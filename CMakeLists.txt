@@ -170,6 +170,17 @@ qt6_add_translations(restore-gui
     QM_FILES_OUTPUT_VARIABLE qm_files
 )
 
+# Tests (not built by default): cmake -B build -DBUILD_TESTING=ON && ctest --test-dir build
+option(BUILD_TESTING "Build the unit tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_executable(test_git tests/test_git.cpp src/git.cpp src/cmd.cpp)
+    target_include_directories(test_git PRIVATE src)
+    target_link_libraries(test_git Qt6::Core Qt6::Test)
+    add_test(NAME test_git COMMAND test_git)
+endif()
+
 # Set target properties
 set_target_properties(restore-gui PROPERTIES
     OUTPUT_NAME "restore-gui"

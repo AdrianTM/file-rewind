@@ -547,17 +547,27 @@ Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, c
     }
     const bool firstCheckpoint = headId().isEmpty();
 
-    QStringList addArgs {QStringLiteral("add"), QStringLiteral("-A"), QStringLiteral("--ignore-errors"),
+    // A safety checkpoint must be complete; a normal one saves what it can and reports the rest
+    QStringList addArgs {QStringLiteral("add"), QStringLiteral("-A"),
+                         kind == Checkpoint::Kind::Safety ? QStringLiteral("--no-ignore-errors")
+                                                          : QStringLiteral("--ignore-errors"),
                          QStringLiteral("--")};
     addArgs += files.isEmpty() ? QStringList {QStringLiteral(".")} : files;
     const CmdResult added = git(addArgs);
     if (!added.ok()) {
+        setError(added);
         if (added.authCancelled) {
-            setError(added);
+            return Result::Failed;
+        }
+        if (kind == Checkpoint::Kind::Safety) {
+            // A restore must never run unless everything it may overwrite is saved first. The strict
+            // "git add" wrote nothing, so the index (which may hold the user's own staged work in an
+            // in-folder repository) is left exactly as it was.
+            error = tr("Some of your current files could not be saved first, so nothing was restored.") + "\n\n"
+                    + error;
             return Result::Failed;
         }
         // Some files could not be read; keep going with the rest but tell the user
-        setError(added);
     }
 
     if (!firstCheckpoint) {
