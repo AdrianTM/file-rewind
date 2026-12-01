@@ -635,7 +635,11 @@ bool MainWindow::openFolder(const QString &path, FolderSource source)
         return false;
     }
     notification->clear();
+    const QString previousFolder = git.folder();
     git.setFolder(folder);
+    if (git.folder() != previousFolder) {
+        shownKey.clear(); // ticks and the current file belong to the folder that was on screen
+    }
     settings.setValue(QStringLiteral("lastFolder"), git.folder());
     addRecentFolder(git.folder());
 

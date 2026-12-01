@@ -1,10 +1,13 @@
 // Tests for the checkpoint store (src/git.cpp). Build with -DBUILD_TESTING=ON, run with ctest.
 #include <QFile>
+#include <QCommandLineParser>
 #include <QCryptographicHash>
 #include <QLockFile>
 #include <QProcess>
 #include <QScopeGuard>
+#include <QPushButton>
 #include <QTemporaryDir>
+#include <QTreeWidget>
 #include <QtTest>
 
 #include <fcntl.h>
@@ -16,6 +19,7 @@
 #include <unistd.h>
 
 #include "git.h"
+#include "mainwindow.h"
 #include "cmd.h"
 #include "schedule.h"
 
@@ -121,6 +125,18 @@ class TestGit : public QObject
     QTemporaryDir roots {temporaryRoot()};
     EnvOverride tempLocation {"TMPDIR", QFile::encodeName(roots.path())};
 
+public:
+    static void initMain()
+    {
+        static QTemporaryDir desktop;
+        if (!desktop.isValid()) {
+            qFatal("Could not create the temporary Qt runtime directory");
+        }
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+        qputenv("XDG_RUNTIME_DIR", QFile::encodeName(desktop.path()));
+        qputenv("XDG_CACHE_HOME", QFile::encodeName(desktop.filePath("cache")));
+    }
+
 private slots:
     void initTestCase()
     {
@@ -128,6 +144,48 @@ private slots:
         QVERIFY(roots.isValid());
         ::umask(022); // new files would be 0644: metadata must put the real modes back
         Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
+        QCoreApplication::setOrganizationName("restore-gui-tests");
+        QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, roots.filePath("settings"));
+        QSettings::setPath(QSettings::NativeFormat, QSettings::SystemScope, roots.filePath("system-settings"));
+    }
+
+    void checkedFilesBelongToTheirFolder()
+    {
+        QTemporaryDir first, second, unprotected, home;
+        const EnvOverride testHome("HOME", QFile::encodeName(home.path()));
+        const EnvOverride testData("XDG_DATA_HOME", QFile::encodeName(home.filePath("data")));
+        const EnvOverride testPath("PATH", QFile::encodeName(home.path()) + ':' + qgetenv("PATH"));
+        writeFile(home.filePath("crontab"), "#!/bin/sh\nexit 0\n");
+        setMode(home.filePath("crontab"), 0700);
+        Schedule::setSystemCronFileForTesting(home.filePath("system-crontab"));
+        const auto resetCron = qScopeGuard([] { Schedule::setSystemCronFileForTesting({}); });
+        for (const QString &folder : {first.path(), second.path()}) {
+            writeFile(folder + "/notes", "saved");
+            QCOMPARE(Git(folder).createCheckpoint("one"), Git::Result::Created);
+            writeFile(folder + "/notes", "changed");
+        }
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", first.path()});
+        MainWindow window(parser);
+        QCOMPARE(window.changesTree->topLevelItemCount(), 1);
+        window.changesTree->topLevelItem(0)->setCheckState(0, Qt::Checked);
+        window.refresh();
+        QCOMPARE(window.checkedFiles(), QStringList {"notes"});
+        QVERIFY(window.openFolder(first.path() + "/."));
+        QCOMPARE(window.checkedFiles(), QStringList {"notes"});
+        QVERIFY(window.pushRestoreFiles->isEnabled());
+        QVERIFY(window.openFolder(second.path()));
+        QCOMPARE(window.changesTree->topLevelItemCount(), 1);
+        QCOMPARE(window.changesTree->topLevelItem(0)->text(0), QString("notes"));
+        QVERIFY(window.checkedFiles().isEmpty());
+        QVERIFY(!window.pushRestoreFiles->isEnabled());
+
+        // A folder without history doesn't rebuild the change list. Returning still starts fresh.
+        window.changesTree->topLevelItem(0)->setCheckState(0, Qt::Checked);
+        QVERIFY(window.openFolder(unprotected.path()));
+        QVERIFY(window.openFolder(second.path()));
+        QVERIFY(window.checkedFiles().isEmpty());
+        QVERIFY(!window.pushRestoreFiles->isEnabled());
     }
 
     void folderEligibilityUsesCanonicalPath()
@@ -4054,5 +4112,5 @@ private slots:
     }
 };
 
-QTEST_GUILESS_MAIN(TestGit)
+QTEST_MAIN(TestGit)
 #include "test_git.moc"

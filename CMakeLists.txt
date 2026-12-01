@@ -175,13 +175,15 @@ option(BUILD_TESTING "Build the unit tests" OFF)
 if(BUILD_TESTING)
     enable_testing()
     find_package(Qt6 REQUIRED COMPONENTS Test)
-    add_executable(test_git tests/test_git.cpp src/git.cpp src/cmd.cpp src/schedule.cpp)
+    set(TEST_SOURCES ${SOURCES})
+    list(REMOVE_ITEM TEST_SOURCES src/main.cpp)
+    add_executable(test_git tests/test_git.cpp ${TEST_SOURCES})
     target_include_directories(test_git PRIVATE src)
     target_compile_definitions(test_git PRIVATE HELPER_PATH="${CMAKE_SOURCE_DIR}/scripts/helper"
                                                 SOURCE_DIR="${CMAKE_SOURCE_DIR}"
                                                 RESTORE_GUI_BINARY="$<TARGET_FILE:restore-gui>")
     add_dependencies(test_git restore-gui)
-    target_link_libraries(test_git Qt6::Core Qt6::Test)
+    target_link_libraries(test_git Qt6::Widgets Qt6::DBus Qt6::Test)
     add_test(NAME test_git COMMAND test_git)
 endif()
 

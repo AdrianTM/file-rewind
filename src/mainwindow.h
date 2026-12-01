@@ -61,6 +61,7 @@ protected:
     void changeEvent(QEvent *event) override;
 
 private:
+    friend class ::TestGit;
     enum Page { WelcomePage, UnprotectedPage, HistoryPage };
 
     Git git;
