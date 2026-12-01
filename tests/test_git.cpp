@@ -3,11 +3,14 @@
 #include <QCryptographicHash>
 #include <QLockFile>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtTest>
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -117,6 +120,78 @@ private slots:
         QVERIFY(roots.isValid());
         ::umask(022); // new files would be 0644: metadata must put the real modes back
         Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
+    }
+
+    void exportVersionReplacesDestinationAtomically_data()
+    {
+        QTest::addColumn<bool>("preview");
+        QTest::newRow("save as") << false;
+        QTest::newRow("open temporary copy") << true;
+    }
+
+    void exportVersionReplacesDestinationAtomically()
+    {
+        QFETCH(bool, preview);
+        QTemporaryDir dir, exports;
+        initRepo(dir.path());
+        const QByteArray bytes("one\0two", 7);
+        writeFile(dir.filePath("document"), bytes);
+        writeFile(dir.filePath("empty"), {});
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString id = git.checkpoints().first().id;
+        const QString destination = exports.filePath("copy");
+        const auto save = [&](const QString &file) {
+            return preview ? git.exportReadOnlyPreview(id, file, destination) : git.exportVersion(id, file, destination);
+        };
+        const QByteArray previous("previous copy");
+        if (preview) {
+            QVERIFY(save("document")); // first Open creates an owner-only, read-only copy
+            struct stat st {};
+            QVERIFY(::stat(QFile::encodeName(destination).constData(), &st) == 0);
+            QCOMPARE(st.st_mode & 0777, 0400);
+        } else {
+            writeFile(destination, previous);
+        }
+        const QByteArray originalBytes = preview ? bytes : previous;
+
+        QVERIFY(!save("missing"));
+        QVERIFY(git.lastError().contains("missing"));
+        QCOMPARE(readFile(destination), originalBytes);
+
+        // Force a real filesystem error when the buffered bytes are flushed.
+        {
+            struct rlimit original {};
+            QVERIFY(::getrlimit(RLIMIT_FSIZE, &original) == 0);
+            struct sigaction ignoreSignal {}, previousSignal {};
+            ignoreSignal.sa_handler = SIG_IGN;
+            sigemptyset(&ignoreSignal.sa_mask);
+            QVERIFY(::sigaction(SIGXFSZ, &ignoreSignal, &previousSignal) == 0);
+            const auto restoreSignal = qScopeGuard([&] { ::sigaction(SIGXFSZ, &previousSignal, nullptr); });
+            const struct rlimit limited {1, original.rlim_max};
+            QVERIFY(::setrlimit(RLIMIT_FSIZE, &limited) == 0);
+            const auto restoreLimit = qScopeGuard([&] { ::setrlimit(RLIMIT_FSIZE, &original); });
+            QVERIFY(!save("document"));
+        }
+        QVERIFY2(git.lastError().contains(destination), qPrintable(git.lastError()));
+        QCOMPARE(readFile(destination), originalBytes);
+        if (preview) {
+            struct stat st {};
+            QVERIFY(::stat(QFile::encodeName(destination).constData(), &st) == 0);
+            QCOMPARE(st.st_mode & 0777, 0400);
+        }
+        QVERIFY2(save("document"), qPrintable(git.lastError()));
+        QCOMPARE(readFile(destination), bytes);
+        QVERIFY(save("empty"));
+        QCOMPARE(QFileInfo(destination).size(), 0);
+        QVERIFY(QFileInfo(destination).isFile());
+        if (preview) {
+            const QString occupied = exports.filePath("folder");
+            QVERIFY(QDir().mkdir(occupied));
+            QVERIFY(!git.exportReadOnlyPreview(id, "document", occupied));
+            QVERIFY2(git.lastError().contains(occupied), qPrintable(git.lastError()));
+            QVERIFY(QFileInfo(occupied).isDir());
+        }
     }
 
     // CODE_REVIEW item 1: a restore must stop when unsaved work can't be saved first

@@ -38,10 +38,12 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QSysInfo>
+#include <QTemporaryDir>
 
 #include <algorithm>
 #include <pwd.h>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -963,6 +965,50 @@ QByteArray Git::fileContent(const QString &id, const QString &path, bool *ok)
         return {};
     }
     return result.out;
+}
+
+bool Git::exportVersion(const QString &id, const QString &path, const QString &destination)
+{
+    error.clear();
+    bool ok = false;
+    const QByteArray content = fileContent(id, path, &ok);
+    if (!ok) {
+        return false;
+    }
+
+    QSaveFile out(destination);
+    if (!out.open(QIODevice::WriteOnly) || out.write(content) != content.size() || !out.commit()) {
+        error = destination + QStringLiteral(": ") + out.errorString();
+        return false;
+    }
+    return true;
+}
+
+bool Git::exportReadOnlyPreview(const QString &id, const QString &path, const QString &destination)
+{
+    authCancelled = false;
+    // QSaveFile refuses a read-only destination. Prepare the replacement beside the old
+    // preview, which can still be open in a viewer, and publish it already read-only.
+    const QFileInfo target(destination);
+    QTemporaryDir staging(target.absolutePath() + QStringLiteral("/.preview-XXXXXX"));
+    if (!staging.isValid()) {
+        error = destination + QStringLiteral(": ") + staging.errorString();
+        return false;
+    }
+    QFile preview(staging.filePath(target.fileName()));
+    if (!exportVersion(id, path, preview.fileName())) {
+        error.prepend(destination + QStringLiteral(": "));
+        return false;
+    }
+    if (!preview.setPermissions(QFile::ReadOwner)) {
+        error = destination + QStringLiteral(": ") + preview.errorString();
+        return false;
+    }
+    if (::rename(QFile::encodeName(preview.fileName()).constData(), QFile::encodeName(destination).constData()) != 0) {
+        error = destination + QStringLiteral(": ") + QString::fromLocal8Bit(std::strerror(errno));
+        return false;
+    }
+    return true;
 }
 
 qint64 Git::storageSize()

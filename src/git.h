@@ -127,6 +127,8 @@ public:
     [[nodiscard]] QList<FileVersion> fileHistory(const QString &path); // newest first
     [[nodiscard]] QStringList filesEverSaved(); // every path that appears in any checkpoint
     [[nodiscard]] QByteArray fileContent(const QString &id, const QString &path, bool *ok = nullptr);
+    [[nodiscard]] bool exportVersion(const QString &id, const QString &path, const QString &destination);
+    [[nodiscard]] bool exportReadOnlyPreview(const QString &id, const QString &path, const QString &destination);
     [[nodiscard]] qint64 storageSize();
 
     // Partial: a checkpoint was saved, but without some files or their permissions (lastError())

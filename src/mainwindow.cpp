@@ -1525,26 +1525,17 @@ void MainWindow::runRestoreFiles(const Checkpoint &target, const QStringList &fi
 QString MainWindow::extractVersion(const Checkpoint &checkpoint, const QString &file)
 {
     if (!tempDir.isValid()) {
-        return {};
-    }
-    bool ok = false;
-    const QByteArray content = git.fileContent(checkpoint.id, file, &ok);
-    if (!ok) {
-        showFailure(tr("The checkpoint version of this file could not be read."));
+        QMessageBox::warning(this, tr("Something went wrong"),
+                             tr("The temporary copy could not be saved.") + '\n' + tempDir.errorString());
         return {};
     }
     const QString dir = tempDir.path() + '/' + checkpoint.id.left(10);
     QDir().mkpath(dir);
     const QString path = dir + '/' + QFileInfo(file).fileName();
-    QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner);
-    QFile out(path);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    if (!git.exportReadOnlyPreview(checkpoint.id, file, path)) {
+        showFailure(tr("The temporary copy of this checkpoint version could not be saved."));
         return {};
     }
-    out.write(content);
-    out.close();
-    // Read-only, so nobody edits the temporary copy thinking it is the real file
-    QFile::setPermissions(path, QFile::ReadOwner | QFile::ReadGroup);
     return path;
 }
 
@@ -1567,10 +1558,7 @@ void MainWindow::saveVersion(const Checkpoint &checkpoint, const QString &file, 
     if (destination.isEmpty()) {
         return;
     }
-    bool ok = false;
-    const QByteArray content = git.fileContent(checkpoint.id, file, &ok);
-    QFile out(destination);
-    if (!ok || !out.open(QIODevice::WriteOnly | QIODevice::Truncate) || out.write(content) != content.size()) {
+    if (!git.exportVersion(checkpoint.id, file, destination)) {
         showFailure(tr("The file could not be saved."));
         return;
     }
