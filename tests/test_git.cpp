@@ -1810,6 +1810,155 @@ private slots:
         QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0600));
     }
 
+    void recreatedFileIsComparedWithSelectedCheckpoint_data()
+    {
+        QTest::addColumn<bool>("throughHelper");
+        QTest::newRow("personal folder") << false;
+        QTest::newRow("system folder") << true;
+    }
+
+    void recreatedFileIsComparedWithSelectedCheckpoint()
+    {
+        QFETCH(bool, throughHelper);
+        QTemporaryDir dir, helperRoot;
+        if (throughHelper && !useHelper(helperRoot)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        const QString name = QStringLiteral("sub/-[draft]\tcopy.txt");
+        const QString file = dir.filePath(name);
+        QVERIFY(QDir().mkdir(dir.filePath("sub")));
+        writeFile(file, "saved line\n");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("before deletion"), Git::Result::Created);
+        const QString before = git.checkpoints().first().id;
+        QVERIFY(QFile::remove(file));
+        QCOMPARE(git.createCheckpoint("deleted"), Git::Result::Created);
+        const QString after = git.checkpoints().first().id;
+        writeFile(file, "current line\n");
+        const QByteArray originalIndex = readFile(git.gitDir() + "/index");
+        QVERIFY(!originalIndex.isEmpty());
+
+        const ChangeScan old = git.changesSince(before);
+        QVERIFY2(old.ok(), qPrintable(old.error));
+        QCOMPARE(old.changes.size(), 1);
+        QCOMPARE(old.changes.first().kind, FileChange::Kind::Modified);
+        QCOMPARE(old.changes.first().path, name);
+        QVERIFY(!old.changes.first().permissionsOnly);
+        const ChangeScan latest = git.changesSince(after);
+        QVERIFY2(latest.ok(), qPrintable(latest.error));
+        QCOMPARE(latest.changes.size(), 1);
+        QCOMPARE(latest.changes.first().kind, FileChange::Kind::Added);
+        bool ok = false;
+        const QString patch = git.diff(before, {name}, &ok);
+        QVERIFY2(ok, qPrintable(git.lastError()));
+        QVERIFY2(patch.contains("-saved line\n+current line\n"), qPrintable(patch));
+        QVERIFY(!patch.contains("/dev/null"));
+
+        ignore(git, "*.txt\n");
+        const ChangeScan ignored = git.changesSince(before);
+        QVERIFY2(ignored.ok(), qPrintable(ignored.error));
+        QCOMPARE(ignored.changes.size(), 1);
+        QCOMPARE(ignored.changes.first().kind, FileChange::Kind::Modified);
+        writeFile(file, "saved line\n");
+        const ChangeScan identical = git.changesSince(before);
+        QVERIFY2(identical.ok(), qPrintable(identical.error));
+        QVERIFY(identical.changes.isEmpty());
+        QVERIFY(git.diff(before, {name}, &ok).isEmpty());
+        QVERIFY2(ok, qPrintable(git.lastError()));
+        setMode(file, 0600);
+        const ChangeScan permissions = git.changesSince(before);
+        QVERIFY2(permissions.ok(), qPrintable(permissions.error));
+        QCOMPARE(permissions.changes.size(), 1);
+        QVERIFY(permissions.changes.first().permissionsOnly);
+        QCOMPARE(readFile(git.gitDir() + "/index"), originalIndex);
+    }
+
+    void historicalDiffIncludesTrackedAdditions()
+    {
+        QTemporaryDir dir;
+        initRepo(dir.path());
+        writeFile(dir.filePath("recreated"), "old\n");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString one = git.checkpoints().first().id;
+        QVERIFY(QFile::remove(dir.filePath("recreated")));
+        writeFile(dir.filePath("new"), "added\n");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        writeFile(dir.filePath("recreated"), "back\n");
+        writeFile(dir.filePath("new"), "staged\n");
+        runGit(dir.path(), {"add", "--", "new"});
+        writeFile(dir.filePath("new"), "working\n");
+        const QByteArray index = readFile(git.gitDir() + "/index");
+        bool ok = false;
+        const QString patch = git.diff(one, {"new", "recreated"}, &ok);
+        QVERIFY2(ok, qPrintable(git.lastError()));
+        QVERIFY2(patch.contains("-old\n+back\n"), qPrintable(patch));
+        QVERIFY2(patch.contains("+working\n"), qPrintable(patch));
+        QCOMPARE(patch.count("diff --git "), 2);
+        QCOMPARE(readFile(git.gitDir() + "/index"), index);
+    }
+
+    void recreatedBinaryFilesAndLinksAreCompared()
+    {
+        QTemporaryDir dir;
+        const QString file = dir.filePath("data.bin");
+        const QString link = dir.filePath("shortcut");
+        const QByteArray original("abc\0one", 7);
+        writeFile(file, original);
+        QVERIFY(QFile::link("old-target", link));
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString one = git.checkpoints().first().id;
+        QVERIFY(QFile::remove(file));
+        QVERIFY(QFile::remove(link));
+        QCOMPARE(git.createCheckpoint("deleted"), Git::Result::Created);
+        writeFile(file, QByteArray("abc\0two", 7)); // same size, different bytes after the NUL
+        QVERIFY(QFile::link("new-target", link));
+        const ChangeScan changed = git.changesSince(one);
+        QVERIFY2(changed.ok(), qPrintable(changed.error));
+        QCOMPARE(changed.changes.size(), 2);
+        for (const FileChange &change : changed.changes) {
+            QCOMPARE(change.kind, FileChange::Kind::Modified);
+        }
+        bool ok = false;
+        const QString patch = git.diff(one, {"data.bin", "shortcut"}, &ok);
+        QVERIFY2(ok, qPrintable(git.lastError()));
+        QVERIFY2(patch.contains("Binary files"), qPrintable(patch));
+        QVERIFY2(patch.contains("-old-target") && patch.contains("+new-target"), qPrintable(patch));
+        writeFile(file, original);
+        QVERIFY(QFile::remove(link));
+        QVERIFY(QFile::link("old-target", link));
+        const ChangeScan same = git.changesSince(one);
+        QVERIFY2(same.ok(), qPrintable(same.error));
+        QVERIFY(same.changes.isEmpty());
+    }
+
+    void unreadableRecreatedFileReportsComparisonError()
+    {
+        if (getuid() == 0) {
+            QSKIP("root can read the file");
+        }
+        QTemporaryDir dir;
+        const QString path = dir.filePath("document");
+        writeFile(path, "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString one = git.checkpoints().first().id;
+        QVERIFY(QFile::remove(path));
+        QCOMPARE(git.createCheckpoint("deleted"), Git::Result::Created);
+        writeFile(path, "new");
+        setMode(path, 0000);
+        const ChangeScan scan = git.changesSince(one);
+        bool ok = true;
+        const QString patch = git.diff(one, {"document"}, &ok);
+        setMode(path, 0600);
+        QVERIFY(!scan.ok());
+        QVERIFY2(scan.error.contains("document"), qPrintable(scan.error));
+        QVERIFY(!ok);
+        QVERIFY(patch.isEmpty());
+        QVERIFY2(git.lastError().contains("document"), qPrintable(git.lastError()));
+    }
+
     void failedChangeScanIsDistinctFromClean()
     {
         QTemporaryDir dir;

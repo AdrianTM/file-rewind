@@ -470,7 +470,7 @@ bool Git::folderExists() const
     return QFileInfo(workTree).isDir();
 }
 
-CmdResult Git::git(const QStringList &args, const QByteArray &input)
+CmdResult Git::git(const QStringList &args, const QByteArray &input, const QString &temporaryIndex, bool appendInputPaths)
 {
     if (rootMode) {
         checkRootTrust(); // again: the folder or store may have changed since it was opened
@@ -502,6 +502,10 @@ CmdResult Git::git(const QStringList &args, const QByteArray &input)
                           QStringLiteral("--no-optional-locks"),
                           QStringLiteral("--literal-pathspecs"),
                           QStringLiteral("--git-dir=") + repoDir};
+    if (!temporaryIndex.isEmpty()) {
+        fullArgs << QStringLiteral("-c") << QStringLiteral("core.splitIndex=false")
+                 << QStringLiteral("-c") << QStringLiteral("core.sparseCheckout=false");
+    }
     if (folderExists()) {
         fullArgs << QStringLiteral("--work-tree=") + workTree;
     } else {
@@ -541,10 +545,16 @@ CmdResult Git::git(const QStringList &args, const QByteArray &input)
     }
     fullArgs += args;
     // A fixed locale: some of git's messages are recognised ("no note found")
-    const CmdResult result = Cmd::run(QStringLiteral("/usr/bin/env"),
-                                      QStringList {QStringLiteral("LC_ALL=C"), QStringLiteral("LANGUAGE="), gitProgram()}
-                                          + fullArgs,
-                                      input);
+    QStringList env {QStringLiteral("LC_ALL=C"), QStringLiteral("LANGUAGE=")};
+    if (!temporaryIndex.isEmpty()) {
+        env << QStringLiteral("GIT_INDEX_FILE=") + temporaryIndex;
+    }
+    if (appendInputPaths) {
+        // Append NUL-delimited paths after "--" in batches that fit the system argument limit.
+        env << QStringLiteral("/usr/bin/xargs") << QStringLiteral("-0") << QStringLiteral("-r");
+    }
+    env << gitProgram();
+    const CmdResult result = Cmd::run(QStringLiteral("/usr/bin/env"), env + fullArgs, input);
     authCancelled = result.authCancelled;
     return result;
 }
@@ -849,7 +859,7 @@ QString Git::protectingFolder(const QString &path)
 
 // A tracked diff may call an inaccessible file deleted. Verify the name and remember
 // the directory where traversal stopped if its presence cannot be determined.
-bool Git::checkDeletion(const QByteArray &path, bool *deleted, QSet<QString> *skipped)
+Git::DeletionCheck Git::checkDeletion(const QByteArray &path, QSet<QString> *skipped)
 {
     qsizetype parentLength = 0;
     QByteArray leaf;
@@ -861,30 +871,30 @@ bool Git::checkDeletion(const QByteArray &path, bool *deleted, QSet<QString> *sk
         ::close(dir);
     }
     // A directory replacing the saved file also means the file itself is gone.
-    *deleted = lookupError == ENOENT || lookupError == ENOTDIR || (lookupError == 0 && S_ISDIR(st.st_mode));
-    if (*deleted || lookupError == 0) {
-        return true;
+    if (lookupError == ENOENT || lookupError == ENOTDIR || (lookupError == 0 && S_ISDIR(st.st_mode))) {
+        return DeletionCheck::Deleted;
+    }
+    if (lookupError == 0) {
+        return DeletionCheck::Present;
     }
 
     // The helper that ran the diff may be able to check a name the GUI cannot reach.
     if (elevate && QString::fromUtf8(path).toUtf8() == path) {
         const CmdResult result = findProbe({QString::fromUtf8(path)});
         if (result.ok()) {
-            *deleted = result.out.startsWith(QByteArray("d\0", 2));
-            return true;
+            return result.out.startsWith(QByteArray("d\0", 2)) ? DeletionCheck::Deleted : DeletionCheck::Present;
         }
         if (result.exitCode == 1 && (result.err.endsWith(": No such file or directory\n")
                                      || result.err.endsWith(": Not a directory\n"))) {
-            *deleted = true;
-            return true;
+            return DeletionCheck::Deleted;
         }
         if (result.authCancelled || (result.exitCode != 1 && !result.err.contains("cannot safely check a path"))) {
             setError(result);
-            return false;
+            return DeletionCheck::Failed;
         }
     }
     skipped->insert(parentLength ? QString::fromUtf8(path.left(parentLength)) : QStringLiteral("./"));
-    return true;
+    return DeletionCheck::Unknown;
 }
 
 ChangeScan Git::changesSince(const QString &id)
@@ -916,6 +926,7 @@ ChangeScan Git::changesSince(const QString &id)
     }
 
     QSet<QString> skipped;
+    QSet<QByteArray> recreated;
     if (!id.isEmpty()) {
         const CmdResult result = git({QStringLiteral("diff"), QStringLiteral("--name-status"), QStringLiteral("-z"),
                                       QStringLiteral("--no-renames"), id});
@@ -936,11 +947,15 @@ ChangeScan Git::changesSince(const QString &id)
                 change.kind = FileChange::Kind::Added;
                 break;
             case 'D': {
-                bool deleted = false;
-                if (!checkDeletion(fields.at(i + 1), &deleted, &skipped)) {
+                const QByteArray &path = fields.at(i + 1);
+                const auto state = checkDeletion(path, &skipped);
+                if (state == DeletionCheck::Failed) {
                     return failure();
                 }
-                if (!deleted) {
+                if (state == DeletionCheck::Present) {
+                    recreated.insert(path);
+                }
+                if (state != DeletionCheck::Deleted) {
                     continue;
                 }
                 change.kind = FileChange::Kind::Deleted;
@@ -953,6 +968,24 @@ ChangeScan Git::changesSince(const QString &id)
         }
     }
 
+    if (!recreated.isEmpty()) {
+        const CmdResult compared = compareSaved(id, {}, recreated.values().join('\0') + '\0');
+        if (!compared.ok()) {
+            setError(compared);
+            return failure();
+        }
+        // --numstat -z gives added-count TAB removed-count TAB path NUL, including for binaries.
+        // It compares contents, reporting a read error if the bytes cannot be compared.
+        for (const QByteArray &record : compared.out.split('\0')) {
+            if (!record.isEmpty()) {
+                const qsizetype countsEnd = record.indexOf('\t', record.indexOf('\t') + 1);
+                const QByteArray path = record.mid(countsEnd + 1);
+                if (recreated.contains(path)) {
+                    changes.append({FileChange::Kind::Modified, QString::fromUtf8(path)});
+                }
+            }
+        }
+    }
     const CmdResult untracked = git({QStringLiteral("ls-files"), QStringLiteral("-z"), QStringLiteral("--others"),
                                      QStringLiteral("--exclude-standard")});
     if (!untracked.ok()) {
@@ -960,7 +993,7 @@ ChangeScan Git::changesSince(const QString &id)
         return failure();
     }
     for (const QByteArray &path : untracked.out.split('\0')) {
-        if (!path.isEmpty()) {
+        if (!path.isEmpty() && !recreated.contains(path)) {
             changes.append({FileChange::Kind::Added, QString::fromUtf8(path)});
         }
     }
@@ -1019,19 +1052,67 @@ bool Git::addPermissionChanges(const QString &id, QList<FileChange> *changes, co
     return true;
 }
 
-QString Git::diff(const QString &id, const QStringList &files)
+namespace
 {
-    QStringList args {QStringLiteral("diff"),          QStringLiteral("--no-color"),        QStringLiteral("--no-ext-diff"),
-                      QStringLiteral("--no-textconv"),
-                      QStringLiteral("--no-renames"),   QStringLiteral("--src-prefix=a/"), QStringLiteral("--dst-prefix=b/"),
-                      id,                               QStringLiteral("--")};
-    args += files;
-    const CmdResult result = git(args);
-    if (!result.ok()) {
-        setError(result);
+QStringList patchOptions()
+{
+    return {QStringLiteral("diff"), QStringLiteral("--no-color"), QStringLiteral("--no-ext-diff"),
+            QStringLiteral("--no-textconv"), QStringLiteral("--no-renames"), QStringLiteral("--src-prefix=a/"),
+            QStringLiteral("--dst-prefix=b/")};
+}
+} // namespace
+
+// Compare the checkpoint's entries with the live files even if they have since left
+// the real index. read-tree populates only the private index and never checks out files.
+CmdResult Git::compareSaved(const QString &id, const QStringList &files, const QByteArray &pathsForStats)
+{
+    const bool stats = !pathsForStats.isEmpty();
+    if (elevate) {
+        const CmdResult result = Cmd::runHelper(QStringList {QStringLiteral("compare"), repoDir, workTree, id,
+                                                             stats ? QStringLiteral("stats") : QStringLiteral("patch"),
+                                                             QStringLiteral("--")} + files, pathsForStats);
+        authCancelled = result.authCancelled;
+        return result;
+    }
+    QTemporaryDir scratch;
+    if (!scratch.isValid()) {
+        CmdResult failed;
+        failed.err = scratch.errorString().toUtf8();
+        return failed;
+    }
+    const QString index = scratch.filePath(QStringLiteral("index"));
+    const CmdResult prepared = git({QStringLiteral("read-tree"), id}, {}, index);
+    if (!prepared.ok()) {
+        return prepared;
+    }
+    QStringList args = patchOptions();
+    if (stats) {
+        args << QStringLiteral("--numstat") << QStringLiteral("-z");
+    }
+    return git(args + QStringList {id, QStringLiteral("--")} + files, pathsForStats, index, stats);
+}
+
+QString Git::diff(const QString &id, const QStringList &files, bool *ok)
+{
+    if (ok) {
+        *ok = false;
+    }
+    const CmdResult saved = compareSaved(id, files);
+    if (!saved.ok()) {
+        setError(saved);
         return {};
     }
-    return QString::fromUtf8(result.out);
+    // Files newly tracked since this checkpoint exist only on the current side.
+    const CmdResult added = git(patchOptions() + QStringList {QStringLiteral("--diff-filter=A"), id, QStringLiteral("--")}
+                                + files);
+    if (!added.ok()) {
+        setError(added);
+        return {};
+    }
+    if (ok) {
+        *ok = true;
+    }
+    return QString::fromUtf8(saved.out + added.out);
 }
 
 QByteArray Git::fileContent(const QString &id, const QString &path, bool *ok)

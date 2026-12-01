@@ -1598,8 +1598,13 @@ void MainWindow::saveVersion(const Checkpoint &checkpoint, const QString &file, 
 void MainWindow::compareVersion(const Checkpoint &checkpoint, const QString &file, QWidget *parent)
 {
     setBusy(true, false);
-    const QString diff = git.diff(checkpoint.id, {file});
+    bool ok = false;
+    const QString diff = git.diff(checkpoint.id, {file}, &ok);
     setBusy(false, false);
+    if (!ok) {
+        showFailure(tr("The two versions could not be compared."));
+        return;
+    }
     const QString name = QFileInfo(file).fileName();
     CompareDialog dialog(tr("Compare %1").arg(name),
                          tr("<b>%1</b>: the version in “%2” compared with the file as it is now.")

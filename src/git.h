@@ -129,7 +129,7 @@ public:
     [[nodiscard]] bool isProtected(); // has at least one checkpoint
     [[nodiscard]] QList<Checkpoint> checkpoints();
     [[nodiscard]] ChangeScan changesSince(const QString &id);
-    [[nodiscard]] QString diff(const QString &id, const QStringList &files);
+    [[nodiscard]] QString diff(const QString &id, const QStringList &files, bool *ok = nullptr);
     [[nodiscard]] QList<FileVersion> fileHistory(const QString &path); // newest first
     [[nodiscard]] QStringList filesEverSaved(); // every path that appears in any checkpoint
     [[nodiscard]] QByteArray fileContent(const QString &id, const QString &path, bool *ok = nullptr);
@@ -208,7 +208,9 @@ private:
     bool incompleteSave {false};
     QCryptographicHash::Algorithm objectHash {QCryptographicHash::Sha1}; // the store's object ids
 
-    CmdResult git(const QStringList &args, const QByteArray &input = {});
+    CmdResult git(const QStringList &args, const QByteArray &input = {}, const QString &temporaryIndex = {},
+                  bool appendInputPaths = false);
+    CmdResult compareSaved(const QString &id, const QStringList &files, const QByteArray &pathsForStats = {});
     // Only one Restore GUI process (window, scheduled job, reminder) writes to a store at a time
     bool lockStore();
     void unlockStore();
@@ -232,7 +234,8 @@ private:
     bool statPaths(const QList<QByteArray> &paths, Metadata *out);
     bool scanMetadataFor(const QSet<QByteArray> &needed, Metadata *out, const QSet<QString> &inaccessible = {});
     bool addPermissionChanges(const QString &id, QList<FileChange> *changes, const QSet<QString> &inaccessible);
-    bool checkDeletion(const QByteArray &path, bool *deleted, QSet<QString> *skipped);
+    enum class DeletionCheck { Deleted, Present, Unknown, Failed };
+    DeletionCheck checkDeletion(const QByteArray &path, QSet<QString> *skipped);
     MetaStatus readMetadata(const QString &id, Metadata *out);
     bool currentMetadata(const QStringList &selection, Metadata *out, Metadata *previous);
     bool metadataChanged(const QStringList &selection, bool *changed);

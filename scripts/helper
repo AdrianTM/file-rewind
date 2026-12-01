@@ -259,6 +259,7 @@ git_form_arity() {
     "log --no-show-signature --no-renames --name-only -z --format=") echo none ;;
     "diff --name-status -z --no-renames {REV}") echo none ;;
     "diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ {REV} --") echo some ;;
+    "diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ --diff-filter=A {REV} --") echo any ;;
     "diff --cached --quiet") echo none ;;
     "diff --cached --quiet --") echo any ;;
     "ls-files -z --others --exclude-standard" | "ls-files -z --cached") echo none ;;
@@ -351,6 +352,40 @@ require_trusted_parents() {
     for_each_prefix trusted_relative_folder "$parents"
     (($? != 1))
 }
+
+# Compare saved paths with the work tree using an index private to this invocation.
+op_compare() (
+    (($# >= 5)) || die "usage"
+    [[ $5 == -- ]] || die "usage"
+    select_repository "$1" "$2"
+    local rev=$3 format=$4 p scratch
+    [[ $rev =~ ^[0-9a-f]{40}$ && -d $FOLDER ]] || die "invalid checkpoint or folder"
+    shift 5
+    for p in "$@"; do valid_relative "$p" || die "invalid path"; done
+    local -a options
+    case $format in
+    stats) (($# == 0)) || die "usage"; options=(--no-ext-diff --no-textconv --numstat -z --no-renames) ;;
+    patch) options=(--no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/) ;;
+    *) die "invalid comparison" ;;
+    esac
+    require_trusted_store
+    git_command
+    "${GITCMD[@]}" merge-base --is-ancestor "$rev" HEAD || die "unknown checkpoint"
+    scratch=$(mktemp -d -- /tmp/restore-gui-compare.XXXXXXXXXX) || die "cannot prepare comparison"
+    trap 'rm -rf -- "$scratch"' EXIT
+    export GIT_INDEX_FILE="$scratch/index"
+    local -a compare_git=("${GITCMD[@]}" -c core.splitIndex=false -c core.sparseCheckout=false)
+    "${compare_git[@]}" read-tree "$rev" || exit
+    if [[ $format == stats ]]; then
+        while IFS= read -r -d '' p; do
+            valid_relative "$p" || die "invalid path"
+            printf '%s\0' "$p" || exit 1
+        done > "$scratch/paths" || exit 1
+        xargs -0 -r -a "$scratch/paths" "${compare_git[@]}" diff "${options[@]}" "$rev" --
+    else
+        "${compare_git[@]}" diff "${options[@]}" "$rev" -- "$@"
+    fi
+)
 
 op_probe() {
     (($# >= 3)) || die "usage"
@@ -719,6 +754,7 @@ operation=$1
 shift
 case $operation in
 git) op_git "$@" ;;
+compare) op_compare "$@" ;;
 probe) op_probe "$@" ;;
 walk) op_walk "$@" ;;
 init) op_init "$@" ;;
