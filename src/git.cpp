@@ -54,6 +54,17 @@ namespace
 {
 const QString kindTrailer = QStringLiteral("Restore-GUI-Kind");
 const QString configKey = QStringLiteral("restore-gui.folder");
+int openParent(const QByteArray &root, const QByteArray &rel, QByteArray *leaf, qsizetype *parentLength = nullptr);
+
+// Git reports these skips on stderr even when the command succeeds. Keep the whole
+// diagnostic for checkpoints and the directory name for the change list.
+QRegularExpressionMatchIterator unreadableDirectoryWarnings(const QByteArray &diagnostics)
+{
+    static const QRegularExpression warning(
+        QStringLiteral("^warning: could not open directory '(.*?/)': [^\n]+$"),
+        QRegularExpression::MultilineOption | QRegularExpression::DotMatchesEverythingOption);
+    return warning.globalMatch(QString::fromUtf8(diagnostics));
+}
 
 // Temporary and lock files that are not worth keeping in checkpoints
 const QString defaultExcludes = QStringLiteral("# Added by Restore GUI: temporary files that are not worth keeping\n"
@@ -836,27 +847,81 @@ QString Git::protectingFolder(const QString &path)
     return {};
 }
 
-QList<FileChange> Git::changesSince(const QString &id)
+// A tracked diff may call an inaccessible file deleted. Verify the name and remember
+// the directory where traversal stopped if its presence cannot be determined.
+bool Git::checkDeletion(const QByteArray &path, bool *deleted, QSet<QString> *skipped)
 {
+    qsizetype parentLength = 0;
+    QByteArray leaf;
+    const int dir = openParent(QFile::encodeName(workTree), path, &leaf, &parentLength);
+    struct stat st {};
+    int lookupError = errno;
+    if (dir >= 0) {
+        lookupError = ::fstatat(dir, leaf.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : errno;
+        ::close(dir);
+    }
+    // A directory replacing the saved file also means the file itself is gone.
+    *deleted = lookupError == ENOENT || lookupError == ENOTDIR || (lookupError == 0 && S_ISDIR(st.st_mode));
+    if (*deleted || lookupError == 0) {
+        return true;
+    }
+
+    // The helper that ran the diff may be able to check a name the GUI cannot reach.
+    if (elevate && QString::fromUtf8(path).toUtf8() == path) {
+        const CmdResult result = findProbe({QString::fromUtf8(path)});
+        if (result.ok()) {
+            *deleted = result.out.startsWith(QByteArray("d\0", 2));
+            return true;
+        }
+        if (result.exitCode == 1 && (result.err.endsWith(": No such file or directory\n")
+                                     || result.err.endsWith(": Not a directory\n"))) {
+            *deleted = true;
+            return true;
+        }
+        if (result.authCancelled || (result.exitCode != 1 && !result.err.contains("cannot safely check a path"))) {
+            setError(result);
+            return false;
+        }
+    }
+    skipped->insert(parentLength ? QString::fromUtf8(path.left(parentLength)) : QStringLiteral("./"));
+    return true;
+}
+
+ChangeScan Git::changesSince(const QString &id)
+{
+    auto failure = [this]() -> ChangeScan {
+        return {{}, error.isEmpty() ? tr("The changes could not be checked.") : error, {}};
+    };
     QList<FileChange> changes;
     if (!folderExists()) {
-        // Everything in the checkpoint is gone
+        // A missing work tree accounts for every saved path at once. Failure to
+        // inspect the work tree itself cannot establish that its contents are gone.
+        struct stat st {};
+        if (::lstat(QFile::encodeName(workTree).constData(), &st) < 0 && errno != ENOENT && errno != ENOTDIR) {
+            const QString reason = QString::fromLocal8Bit(std::strerror(errno));
+            return {{}, tr("The folder could not be checked.") + ' ' + reason, {}};
+        }
         const CmdResult result = git({QStringLiteral("ls-tree"), QStringLiteral("-r"), QStringLiteral("-z"),
                                       QStringLiteral("--name-only"), id});
+        if (!result.ok()) {
+            setError(result);
+            return failure();
+        }
         for (const QByteArray &path : result.out.split('\0')) {
             if (!path.isEmpty()) {
                 changes.append({FileChange::Kind::Deleted, QString::fromUtf8(path)});
             }
         }
-        return changes;
+        return {changes, {}, {}};
     }
 
+    QSet<QString> skipped;
     if (!id.isEmpty()) {
         const CmdResult result = git({QStringLiteral("diff"), QStringLiteral("--name-status"), QStringLiteral("-z"),
                                       QStringLiteral("--no-renames"), id});
         if (!result.ok()) {
             setError(result);
-            return changes;
+            return failure();
         }
         const QList<QByteArray> fields = result.out.split('\0');
         for (int i = 0; i + 1 < fields.size(); i += 2) {
@@ -870,9 +935,17 @@ QList<FileChange> Git::changesSince(const QString &id)
             case 'A':
                 change.kind = FileChange::Kind::Added;
                 break;
-            case 'D':
+            case 'D': {
+                bool deleted = false;
+                if (!checkDeletion(fields.at(i + 1), &deleted, &skipped)) {
+                    return failure();
+                }
+                if (!deleted) {
+                    continue;
+                }
                 change.kind = FileChange::Kind::Deleted;
                 break;
+            }
             default:
                 change.kind = FileChange::Kind::Modified;
             }
@@ -882,24 +955,38 @@ QList<FileChange> Git::changesSince(const QString &id)
 
     const CmdResult untracked = git({QStringLiteral("ls-files"), QStringLiteral("-z"), QStringLiteral("--others"),
                                      QStringLiteral("--exclude-standard")});
+    if (!untracked.ok()) {
+        setError(untracked);
+        return failure();
+    }
     for (const QByteArray &path : untracked.out.split('\0')) {
         if (!path.isEmpty()) {
             changes.append({FileChange::Kind::Added, QString::fromUtf8(path)});
         }
     }
 
-    addPermissionChanges(id, &changes);
+    if (!addPermissionChanges(id, &changes, skipped)) {
+        return failure();
+    }
     std::sort(changes.begin(), changes.end(),
               [](const FileChange &a, const FileChange &b) { return a.path.localeAwareCompare(b.path) < 0; });
-    return changes;
+    for (const auto &match : unreadableDirectoryWarnings(untracked.err)) {
+        skipped.insert(match.captured(1));
+    }
+    QStringList skippedFolders = skipped.values();
+    skippedFolders.sort();
+    const QString note = skipped.isEmpty() ? QString()
+        : tr("Some folders could not be read, so changes in them are not shown:") + '\n' + skippedFolders.join('\n');
+    return {changes, {}, note};
 }
 
 // Files whose contents are the same as in checkpoint id but whose permissions or owner differ
-void Git::addPermissionChanges(const QString &id, QList<FileChange> *changes)
+bool Git::addPermissionChanges(const QString &id, QList<FileChange> *changes, const QSet<QString> &inaccessible)
 {
     Metadata saved;
-    if (id.isEmpty() || readMetadata(id, &saved) != MetaStatus::Ok) {
-        return; // nothing recorded to compare with
+    const auto status = id.isEmpty() ? MetaStatus::None : readMetadata(id, &saved);
+    if (status != MetaStatus::Ok) {
+        return status == MetaStatus::None; // older checkpoints have no permissions to compare
     }
     QSet<QByteArray> listed;
     for (const FileChange &change : std::as_const(*changes)) {
@@ -912,8 +999,8 @@ void Git::addPermissionChanges(const QString &id, QList<FileChange> *changes)
         }
     }
     Metadata now;
-    if (!scanMetadataFor(needed, &now)) {
-        return;
+    if (!scanMetadataFor(needed, &now, inaccessible)) {
+        return false;
     }
     for (const QByteArray &path : std::as_const(needed)) {
         const FileMeta before = saved.value(path);
@@ -929,14 +1016,7 @@ void Git::addPermissionChanges(const QString &id, QList<FileChange> *changes)
             changes->append(change);
         }
     }
-}
-
-QList<FileChange> Git::unsavedChanges()
-{
-    if (!repoExists()) {
-        return {};
-    }
-    return changesSince(headId());
+    return true;
 }
 
 QString Git::diff(const QString &id, const QStringList &files)
@@ -1035,7 +1115,6 @@ QString Git::commitMessage(const QString &label, Checkpoint::Kind kind)
 namespace
 {
 bool parseMetadata(const QByteArray &data, Git::Metadata *map); // below, with the other metadata code
-int openParent(const QByteArray &root, const QByteArray &rel, QByteArray *leaf); // below
 } // namespace
 
 // Folders inside the checked scope (the whole folder, or the selected paths) that are Git projects of
@@ -1614,10 +1693,8 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
     // are left out. (Not a failure for the safety checkpoint before a restore: git still saves the
     // files it tracks there, and a restore never touches files it doesn't track.)
     QByteArrayList closedFolders;
-    for (const QByteArray &line : added.err.split('\n')) {
-        if (line.startsWith("warning: could not open directory '")) {
-            closedFolders << line;
-        }
+    for (const auto &match : unreadableDirectoryWarnings(added.err)) {
+        closedFolders << match.captured().toUtf8();
     }
     // Folders the search for projects couldn't look into matter only where git couldn't either:
     // git skips ignored folders, so an unreadable one there leaves nothing out
@@ -2230,16 +2307,26 @@ bool sameType(const Git::Metadata &map, const QByteArray &path, char type)
 
 // Opens the folder that holds rel (relative to root) without following any symlink on the way.
 // O_PATH: passing through a folder needs only permission to enter it, not to list it.
-int openParent(const QByteArray &root, const QByteArray &rel, QByteArray *leaf)
+int openParent(const QByteArray &root, const QByteArray &rel, QByteArray *leaf, qsizetype *parentLength)
 {
-    int dir = ::open(root.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     const QList<QByteArray> parts = rel.split('/');
+    *leaf = parts.last();
+    qsizetype length = 0;
+    int dir = ::open(root.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     for (qsizetype i = 0; dir >= 0 && i + 1 < parts.size(); ++i) {
         const int next = ::openat(dir, parts.at(i).constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const int lookupError = errno;
         ::close(dir);
         dir = next;
+        if (dir < 0) {
+            errno = lookupError;
+            break;
+        }
+        length += parts.at(i).size() + 1;
     }
-    *leaf = parts.last();
+    if (parentLength) {
+        *parentLength = length;
+    }
     return dir;
 }
 } // namespace
@@ -2316,16 +2403,27 @@ bool Git::statPaths(const QList<QByteArray> &paths, Metadata *out)
 }
 
 // The scan, completed by exact lookups for needed entries it couldn't reach
-bool Git::scanMetadataFor(const QSet<QByteArray> &needed, Metadata *out)
+bool Git::scanMetadataFor(const QSet<QByteArray> &needed, Metadata *out, const QSet<QString> &inaccessible)
 {
     if (!scanMetadata(out)) {
         return false;
     }
     QList<QByteArray> missing;
     for (const QByteArray &path : needed) {
-        if (path != "." && !out->contains(path)) {
-            missing.append(path);
+        if (path == "." || out->contains(path)) {
+            continue;
         }
+        // A change scan may already have reported a directory it could not search.
+        if (!inaccessible.isEmpty()) {
+            const auto ancestors = parents(path);
+            if (inaccessible.contains(QStringLiteral("./"))
+                || std::any_of(ancestors.cbegin(), ancestors.cend(), [&](const QByteArray &parent) {
+                       return inaccessible.contains(QString::fromUtf8(parent) + '/');
+                   })) {
+                continue;
+            }
+        }
+        missing.append(path);
     }
     std::sort(missing.begin(), missing.end());
     return statPaths(missing, out);

@@ -65,7 +65,7 @@ private:
 
     Git git;
     QList<Checkpoint> checkpointList;
-    QList<FileChange> unsaved;
+    ChangeScan unsaved;
     QList<FileChange> shownChanges;
     QString shownKey; // what the change list shows: "now" or a checkpoint id
     QSettings settings;

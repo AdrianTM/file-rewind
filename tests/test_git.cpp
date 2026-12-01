@@ -1745,6 +1745,9 @@ private slots:
         QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
         runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "add", "-f", "-m",
                             "garbage", one.id});
+        const ChangeScan scan = git.changesSince(one.id);
+        QVERIFY(!scan.ok());
+        QVERIFY2(scan.error.contains("permissions"), qPrintable(scan.error));
         QVERIFY(!git.restoreFiles(one, {"a.txt"}));
         QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
     }
@@ -1807,6 +1810,134 @@ private slots:
         QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0600));
     }
 
+    void failedChangeScanIsDistinctFromClean()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.filePath("notes"), "saved");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString id = git.checkpoints().first().id;
+        const QString index = git.gitDir() + "/index";
+        const QByteArray original = readFile(index);
+        QVERIFY(!original.isEmpty());
+        writeFile(index, "damaged index");
+        const ChangeScan failed = git.changesSince(id);
+        QVERIFY(!failed.ok());
+        QVERIFY2(failed.error.contains("index"), qPrintable(failed.error));
+        QVERIFY(failed.changes.isEmpty());
+        // With no baseline, the first command that reads the damaged index is the untracked listing.
+        const ChangeScan untracked = git.changesSince({});
+        QVERIFY(!untracked.ok());
+        QVERIFY2(untracked.error.contains("index"), qPrintable(untracked.error));
+        QVERIFY(untracked.incompleteNote.isEmpty());
+        writeFile(index, original);
+        const ChangeScan clean = git.changesSince(id);
+        QVERIFY2(clean.ok(), qPrintable(clean.error));
+        QVERIFY(clean.changes.isEmpty());
+    }
+
+    void missingFolderScanChecksCheckpointTree()
+    {
+        QTemporaryDir root;
+        const QString folder = root.filePath("work");
+        QVERIFY(QDir().mkdir(folder));
+        writeFile(folder + "/notes", "saved");
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString id = git.checkpoints().first().id;
+        QVERIFY(QDir(root.path()).rename("work", "moved"));
+        const ChangeScan missing = git.changesSince(id);
+        QVERIFY2(missing.ok(), qPrintable(missing.error));
+        QCOMPARE(missing.changes.size(), 1);
+        QCOMPARE(missing.changes.first().kind, FileChange::Kind::Deleted);
+        const ChangeScan failed = git.changesSince(QString(40, '1'));
+        QVERIFY(!failed.ok());
+        QVERIFY(failed.changes.isEmpty());
+    }
+
+    void unreadableFolderLeavesChangeScanIncomplete_data()
+    {
+        QTest::addColumn<bool>("tracked");
+        QTest::addColumn<bool>("ignored");
+        QTest::addColumn<bool>("throughHelper");
+        QTest::newRow("untracked folder") << false << false << false;
+        QTest::newRow("folder with saved files") << true << false << false;
+        QTest::newRow("saved files below an ignored folder") << true << true << false;
+        QTest::newRow("folder with saved files through helper") << true << false << true;
+    }
+
+    void unreadableFolderLeavesChangeScanIncomplete()
+    {
+        if (getuid() == 0) {
+            QSKIP("root can list the closed folder");
+        }
+        QFETCH(bool, tracked);
+        QFETCH(bool, ignored);
+        QFETCH(bool, throughHelper);
+        QTemporaryDir dir, helperRoot;
+        if (throughHelper && !useHelper(helperRoot)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.filePath("notes"), "saved");
+        const QString name = tracked ? QStringLiteral("closed") : QStringLiteral("it's closed\ntoday");
+        const QString closed = dir.filePath(name);
+        QVERIFY(QDir().mkpath(closed + "/sub"));
+        setMode(closed, 0700);
+        if (tracked) {
+            writeFile(closed + "/a.txt", "saved");
+            writeFile(closed + "/sub/b.txt", "saved");
+            writeFile(dir.filePath("gone.txt"), "saved");
+        }
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString id = git.checkpoints().first().id;
+        if (ignored) {
+            ignore(git, "closed/\n"); // ls-files skips it: the exact lookup must identify the closed folder
+        }
+        if (tracked) {
+            QVERIFY(QFile::remove(dir.filePath("gone.txt")));
+        }
+        writeFile(closed + "/draft", "unsaved");
+        writeFile(dir.filePath("notes"), "changed"); // the tracked part of the scan succeeds
+        setMode(closed, 0000);
+        const ChangeScan partial = git.changesSince(id);
+        writeFile(dir.filePath("notes"), "saved");
+        if (tracked) {
+            writeFile(dir.filePath("gone.txt"), "saved");
+        }
+        const ChangeScan contentsUnchanged = git.changesSince(id);
+        setMode(closed, 0700);
+        QVERIFY2(partial.ok(), qPrintable(partial.error));
+        QStringList modified, deleted;
+        for (const FileChange &change : partial.changes) {
+            if (change.permissionsOnly) {
+                QVERIFY(change.folder);
+                QCOMPARE(change.path, name);
+            } else if (change.kind == FileChange::Kind::Deleted) {
+                deleted << change.path;
+            } else {
+                QCOMPARE(change.kind, FileChange::Kind::Modified);
+                modified << change.path;
+            }
+        }
+        QCOMPARE(modified, QStringList {"notes"});
+        QCOMPARE(deleted, tracked ? QStringList {"gone.txt"} : QStringList {});
+        QCOMPARE(partial.incompleteNote.section(":\n", 1), name + '/');
+        QVERIFY2(contentsUnchanged.ok(), qPrintable(contentsUnchanged.error));
+        for (const FileChange &change : contentsUnchanged.changes) {
+            QVERIFY(change.permissionsOnly);
+            QCOMPARE(change.path, name);
+        }
+        QCOMPARE(contentsUnchanged.incompleteNote, partial.incompleteNote);
+        const ChangeScan readable = git.changesSince(id);
+        QVERIFY2(readable.ok(), qPrintable(readable.error));
+        QVERIFY(readable.incompleteNote.isEmpty());
+        QCOMPARE(readable.changes.size(), ignored ? 0 : 1);
+        if (!ignored) {
+            QCOMPARE(readable.changes.first().path, name + "/draft");
+        }
+    }
+
     // Permission-only changes are listed, so they can be saved and restored like any other change
     void permissionChangesAreListed()
     {
@@ -1816,12 +1947,14 @@ private slots:
         QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
         const Checkpoint one = git.checkpoints().first();
         setMode(dir.path() + "/a.txt", 0600);
-        const QList<FileChange> unsaved = git.unsavedChanges();
+        const QList<FileChange> unsaved = git.changesSince(one.id).changes;
         QCOMPARE(unsaved.size(), 1);
         QVERIFY(unsaved.first().permissionsOnly);
         QCOMPARE(git.createCheckpoint("private"), Git::Result::Created);
-        QVERIFY(git.unsavedChanges().isEmpty());
-        const QList<FileChange> sinceOne = git.changesSince(one.id);
+        const ChangeScan latest = git.changesSince(git.checkpoints().first().id);
+        QVERIFY2(latest.ok(), qPrintable(latest.error));
+        QVERIFY(latest.changes.isEmpty());
+        const QList<FileChange> sinceOne = git.changesSince(one.id).changes;
         QCOMPARE(sinceOne.size(), 1);
         QVERIFY(sinceOne.first().permissionsOnly);
         QVERIFY(git.restoreFiles(one, {"a.txt"}));
@@ -2396,7 +2529,7 @@ private slots:
         runGit(dir.path() + "/fresh", {"init", "-q"});
         writeFile(dir.path() + "/fresh/draft.txt", "draft");
         QStringList selection;
-        for (const FileChange &change : git.unsavedChanges()) {
+        for (const FileChange &change : git.changesSince(one).changes) {
             if (change.path != "other.txt") {
                 selection << change.path;
             }
@@ -2796,7 +2929,7 @@ private slots:
         writeFile(dir.path() + "/mod/draft", "draft");
         writeFile(dir.path() + "/notes", "new");
         QStringList selection;
-        for (const FileChange &change : git.unsavedChanges()) {
+        for (const FileChange &change : git.changesSince(git.checkpoints().first().id).changes) {
             selection << change.path;
         }
         QCOMPARE(git.createCheckpoint("two", Checkpoint::Kind::Manual, selection), Git::Result::Partial);
@@ -3270,7 +3403,7 @@ private slots:
         QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
         const Checkpoint one = git.checkpoints().first();
         setMode(folder, 0750);
-        const QList<FileChange> unsaved = git.unsavedChanges();
+        const QList<FileChange> unsaved = git.changesSince(one.id).changes;
         QCOMPARE(unsaved.size(), 1);
         QVERIFY(unsaved.first().folder);
         QCOMPARE(git.createCheckpoint("shared folder"), Git::Result::Created);

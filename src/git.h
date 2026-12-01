@@ -60,6 +60,13 @@ struct FileChange {
     bool folder {false};          // a folder (empty path: the protected folder itself)
 };
 
+struct ChangeScan {
+    QList<FileChange> changes;
+    QString error;
+    QString incompleteNote; // readable entries are still in changes
+    [[nodiscard]] bool ok() const { return error.isEmpty(); }
+};
+
 // A checkpoint in which one particular file changed
 struct FileVersion {
     Checkpoint checkpoint;
@@ -121,8 +128,7 @@ public:
 
     [[nodiscard]] bool isProtected(); // has at least one checkpoint
     [[nodiscard]] QList<Checkpoint> checkpoints();
-    [[nodiscard]] QList<FileChange> changesSince(const QString &id);
-    [[nodiscard]] QList<FileChange> unsavedChanges();
+    [[nodiscard]] ChangeScan changesSince(const QString &id);
     [[nodiscard]] QString diff(const QString &id, const QStringList &files);
     [[nodiscard]] QList<FileVersion> fileHistory(const QString &path); // newest first
     [[nodiscard]] QStringList filesEverSaved(); // every path that appears in any checkpoint
@@ -224,8 +230,9 @@ private:
     enum class MetaStatus { None, Ok, Failed };
     bool scanMetadata(Metadata *out);
     bool statPaths(const QList<QByteArray> &paths, Metadata *out);
-    bool scanMetadataFor(const QSet<QByteArray> &needed, Metadata *out);
-    void addPermissionChanges(const QString &id, QList<FileChange> *changes);
+    bool scanMetadataFor(const QSet<QByteArray> &needed, Metadata *out, const QSet<QString> &inaccessible = {});
+    bool addPermissionChanges(const QString &id, QList<FileChange> *changes, const QSet<QString> &inaccessible);
+    bool checkDeletion(const QByteArray &path, bool *deleted, QSet<QString> *skipped);
     MetaStatus readMetadata(const QString &id, Metadata *out);
     bool currentMetadata(const QStringList &selection, Metadata *out, Metadata *previous);
     bool metadataChanged(const QStringList &selection, bool *changed);

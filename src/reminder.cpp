@@ -110,7 +110,15 @@ QList<Reminder::StaleFolder> Reminder::findStaleFolders()
         if (days < staleDays) {
             continue;
         }
-        const int changes = int(git.unsavedChanges().size());
+        const ChangeScan scan = git.changesSince(checkpoints.first().id);
+        if (!scan.ok()) {
+            qWarning().noquote() << folder << scan.error;
+            continue;
+        }
+        if (!scan.incompleteNote.isEmpty()) {
+            qWarning().noquote() << folder << scan.incompleteNote;
+        }
+        const int changes = int(scan.changes.size());
         if (changes > 0) {
             result.append({git.folder(), changes, days});
         }

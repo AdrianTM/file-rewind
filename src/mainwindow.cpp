@@ -660,7 +660,7 @@ void MainWindow::refresh()
     const QString selectedId = nowSelected() ? QString() : (targetCheckpoint() ? targetCheckpoint()->id : QString());
     setBusy(true, false);
     checkpointList = git.checkpoints();
-    unsaved = checkpointList.isEmpty() ? QList<FileChange>() : git.unsavedChanges();
+    unsaved = checkpointList.isEmpty() ? ChangeScan() : git.changesSince(checkpointList.first().id);
     setBusy(false, false);
     lastRefresh = QDateTime::currentDateTime();
 
@@ -717,16 +717,27 @@ void MainWindow::updateStatus()
     const QString size = formatSize(git.storageSize());
     const QString details = QStringLiteral("<br><small>%1 · %2</small>")
                                 .arg(last, tr("checkpoints use %1 of disk space").arg(size));
-    if (!git.folderExists()) {
+    if (!unsaved.ok()) {
+        statusDot->setPixmap(dotPixmap(palette().color(QPalette::WindowText)));
+        statusText->setText(QStringLiteral("<b>%1</b><br><small>%2</small>")
+                                .arg(tr("Changes could not be checked"), htmlEscape(unsaved.error)) + details);
+        pushCreate->setEnabled(git.folderExists());
+        pushCreate->setToolTip(tr("Save the current state of all files in this folder (Ctrl+S)"));
+    } else if (!git.folderExists()) {
         statusDot->setPixmap(dotPixmap(kindColor(FileChange::Kind::Deleted)));
         statusText->setText(QStringLiteral("<b>%1</b>").arg(tr("Folder not found")) + details);
         pushCreate->setEnabled(false);
         pushCreate->setToolTip(tr("The folder does not exist"));
-    } else if (!unsaved.isEmpty()) {
+    } else if (!unsaved.changes.isEmpty() || !unsaved.incompleteNote.isEmpty()) {
         statusDot->setPixmap(dotPixmap(QColor(0xe5, 0xa5, 0x0a)));
-        statusText->setText(
-            QStringLiteral("<b>%1</b>").arg(tr("%n change(s) not saved in a checkpoint yet", nullptr, int(unsaved.size())))
-            + details);
+        QStringList status;
+        if (!unsaved.changes.isEmpty()) {
+            status << tr("%n change(s) not saved in a checkpoint yet", nullptr, int(unsaved.changes.size()));
+        }
+        if (!unsaved.incompleteNote.isEmpty()) {
+            status << tr("Some folders could not be checked");
+        }
+        statusText->setText(QStringLiteral("<b>%1</b>").arg(status.join(QStringLiteral(" · "))) + details);
         pushCreate->setEnabled(true);
         pushCreate->setToolTip(tr("Save the current state of all files in this folder (Ctrl+S)"));
     } else {
@@ -807,13 +818,17 @@ void MainWindow::populateTimeline(const QString &selectId)
     auto *now = new QListWidgetItem(tr("Now"), timeline);
     now->setData(TimelineRole::Type, int(TimelineType::Now));
     now->setData(TimelineRole::IsFirst, true);
-    now->setData(TimelineRole::Highlight, !unsaved.isEmpty());
-    if (!git.folderExists()) {
+    now->setData(TimelineRole::Highlight, !unsaved.changes.isEmpty());
+    if (!unsaved.ok()) {
+        now->setData(TimelineRole::Subtitle, tr("Changes could not be checked"));
+    } else if (!git.folderExists()) {
         now->setData(TimelineRole::Subtitle, tr("Folder not found"));
+    } else if (!unsaved.incompleteNote.isEmpty() && unsaved.changes.isEmpty()) {
+        now->setData(TimelineRole::Subtitle, tr("Some folders could not be checked"));
     } else {
-        now->setData(TimelineRole::Subtitle, unsaved.isEmpty()
+        now->setData(TimelineRole::Subtitle, unsaved.changes.isEmpty()
                                                  ? tr("Same as the last checkpoint")
-                                                 : tr("%n unsaved change(s)", nullptr, int(unsaved.size())));
+                                                 : tr("%n unsaved change(s)", nullptr, int(unsaved.changes.size())));
     }
 
     QString lastHeading;
@@ -910,8 +925,9 @@ void MainWindow::showChangesForSelection()
     shownKey = key;
 
     const QString label = htmlEscape(Git::displayLabel(*target));
+    ChangeScan scan;
     if (nowSelected()) {
-        shownChanges = unsaved;
+        scan = unsaved;
         changesTitle->setText(
             QStringLiteral("<b>%1</b><br><small>%2</small>")
                 .arg(tr("Changes since the last checkpoint “%1”").arg(label),
@@ -920,7 +936,7 @@ void MainWindow::showChangesForSelection()
                          .arg(label)));
     } else {
         setBusy(true, false);
-        shownChanges = git.changesSince(target->id);
+        scan = git.changesSince(target->id);
         setBusy(false, false);
         changesTitle->setText(
             QStringLiteral("<b>%1</b><br><small>%2</small>")
@@ -931,6 +947,7 @@ void MainWindow::showChangesForSelection()
                                        locale().toString(target->when.time(), QLocale::ShortFormat)))));
     }
 
+    shownChanges = scan.changes;
     QSignalBlocker blocker(changesTree);
     changesTree->setSortingEnabled(false);
     changesTree->clear();
@@ -981,10 +998,16 @@ void MainWindow::showChangesForSelection()
         }
     }
     changesTree->setSortingEnabled(true);
-    if (shownChanges.isEmpty()) {
+    if (shownChanges.isEmpty() || !scan.incompleteNote.isEmpty()) {
         auto *row = new QTreeWidgetItem(changesTree);
-        row->setText(0, nowSelected() ? tr("Nothing changed since the last checkpoint.")
-                                      : tr("Your files are the same as in this checkpoint."));
+        if (!scan.ok()) {
+            row->setText(0, tr("The changes could not be checked.") + '\n' + scan.error);
+        } else if (!scan.incompleteNote.isEmpty()) {
+            row->setText(0, scan.incompleteNote);
+        } else {
+            row->setText(0, nowSelected() ? tr("Nothing changed since the last checkpoint.")
+                                          : tr("Your files are the same as in this checkpoint."));
+        }
         row->setFlags(Qt::NoItemFlags);
         row->setFirstColumnSpanned(true);
     }
@@ -1265,14 +1288,19 @@ void MainWindow::createCheckpoint()
     edit->setClearButtonEnabled(true);
     auto *onlyChecked = new QCheckBox(tr("Only save the %n checked file(s)", nullptr, int(checked.size())), &dialog);
     onlyChecked->setVisible(!checked.isEmpty());
-    auto *summary = new QLabel(QStringLiteral("<small>%1</small>").arg(describeChanges(unsaved)), &dialog);
+    QString allChanges = unsaved.ok() ? describeChanges(unsaved.changes) : tr("The changes could not be checked.");
+    if (!unsaved.incompleteNote.isEmpty()) {
+        const QString note = htmlEscape(unsaved.incompleteNote).replace('\n', QStringLiteral("<br>"));
+        allChanges = unsaved.changes.isEmpty() ? note : allChanges + QStringLiteral("<br>") + note;
+    }
+    auto *summary = new QLabel(QStringLiteral("<small>%1</small>").arg(allChanges), &dialog);
     summary->setWordWrap(true);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dialog);
     buttons->addButton(tr("Create checkpoint"), QDialogButtonBox::AcceptRole);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(onlyChecked, &QCheckBox::toggled, summary, [&](bool on) {
-        summary->setText(QStringLiteral("<small>%1</small>").arg(describeChanges(on ? checked : unsaved)));
+        summary->setText(QStringLiteral("<small>%1</small>").arg(on ? describeChanges(checked) : allChanges));
     });
     layout->addWidget(prompt);
     layout->addWidget(edit);
