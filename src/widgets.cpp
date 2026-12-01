@@ -86,6 +86,11 @@ protected:
 };
 } // namespace
 
+QColor mixColors(const QColor &a, const QColor &b, qreal ratio)
+{
+    return mix(a, b, ratio);
+}
+
 bool isDarkPalette()
 {
     return QApplication::palette().color(QPalette::Window).lightness() < 128;
@@ -206,8 +211,16 @@ void TimelineDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
     const QPointF center(lineX, dotY);
     if (type == TimelineType::Now) {
         const bool unsaved = index.data(TimelineRole::Highlight).toBool();
-        painter->setPen(QPen(unsaved ? QColor(0xe0, 0x8e, 0x0b) : accent, 2.5));
-        painter->setBrush(unsaved ? QColor(0xf6, 0xd3, 0x2d) : pal.color(QPalette::Base));
+        if (unsaved) {
+            painter->setPen(QPen(QColor(0xe0, 0x8e, 0x0b), 2.5));
+            painter->setBrush(QColor(0xf6, 0xd3, 0x2d));
+        } else if (selected) {
+            painter->setPen(QPen(pal.color(QPalette::HighlightedText), 2.5));
+            painter->setBrush(pal.color(QPalette::HighlightedText));
+        } else {
+            painter->setPen(QPen(accent, 2.5));
+            painter->setBrush(pal.color(QPalette::Base));
+        }
         painter->drawEllipse(center, 7, 7);
     } else {
         QColor fill;

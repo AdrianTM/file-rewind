@@ -53,6 +53,7 @@
 #include <QVBoxLayout>
 
 #include "about.h"
+#include "reminder.h"
 #include "schedule.h"
 #include "widgets.h"
 
@@ -165,11 +166,24 @@ QPushButton *primaryButton(const QString &text, QWidget *parent)
     return button;
 }
 
-const QString primaryStyle = QStringLiteral(
-    "QPushButton#primary { background: palette(highlight); color: palette(highlighted-text);"
-    " border: 1px solid palette(highlight); border-radius: 5px; padding: 6px 18px; font-weight: bold; }"
-    "QPushButton#primary:hover { background: palette(link); border-color: palette(link); }"
-    "QPushButton#primary:disabled { background: palette(midlight); color: palette(mid); border-color: palette(mid); }");
+// The highlighted main action of each page. Colours come from the palette, so
+// it follows light and dark themes (disabled colours need enough contrast in both).
+QString primaryStyle()
+{
+    const QPalette pal = QApplication::palette();
+    const QColor window = pal.color(QPalette::Window);
+    const QColor text = pal.color(QPalette::WindowText);
+    const QColor accent = pal.color(QPalette::Highlight);
+    return QStringLiteral(
+               "QPushButton#primary { background: %1; color: %2; border: 1px solid %1; border-radius: 5px;"
+               " padding: 6px 18px; font-weight: bold; }"
+               "QPushButton#primary:hover { background: %3; border-color: %3; }"
+               "QPushButton#primary:disabled { background: %4; color: %5; border-color: %6; }")
+        .arg(accent.name(), pal.color(QPalette::HighlightedText).name(),
+             mixColors(accent, isDarkPalette() ? QColor(Qt::white) : QColor(Qt::black), 0.15).name(),
+             mixColors(window, text, 0.10).name(), mixColors(window, text, 0.50).name(),
+             mixColors(window, text, 0.20).name());
+}
 } // namespace
 
 MainWindow::MainWindow(const QCommandLineParser &argParser, QWidget *parent)
@@ -236,7 +250,7 @@ MainWindow::~MainWindow()
 
 void MainWindow::buildUi()
 {
-    setStyleSheet(primaryStyle);
+    setStyleSheet(primaryStyle());
     auto *central = new QWidget(this);
     auto *layout = new QVBoxLayout(central);
     layout->setContentsMargins(12, 12, 12, 10);
@@ -307,6 +321,13 @@ QWidget *MainWindow::buildHeader()
     moreMenu->addAction(folderThemeIcon(), tr("Open folder in file manager"), this, [this] {
         QDesktopServices::openUrl(QUrl::fromLocalFile(git.folder()));
     });
+    QAction *remind = moreMenu->addAction(tr("Remind me about unsaved changes"));
+    remind->setCheckable(true);
+    remind->setChecked(Reminder::enabled());
+    remind->setToolTip(tr("When you log in, show a notification if a folder has changes that were not saved in a "
+                          "checkpoint for a week"));
+    connect(remind, &QAction::toggled, this, [](bool on) { Reminder::setEnabled(on); });
+    moreMenu->setToolTipsVisible(true);
     moreMenu->addSeparator();
     moreMenu->addAction(QIcon::fromTheme(QStringLiteral("edit-delete")), tr("Delete all checkpoints of this folder…"),
                         this, &MainWindow::deleteAllCheckpoints);
@@ -1925,6 +1946,10 @@ void MainWindow::showAbout()
 void MainWindow::changeEvent(QEvent *event)
 {
     QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::ApplicationPaletteChange) {
+        setStyleSheet(primaryStyle()); // the theme changed between light and dark
+        return;
+    }
     // Coming back from editing files elsewhere: show the latest state.
     // (Not for system folders, which would ask for the password each time.)
     if (event->type() == QEvent::ActivationChange && isActiveWindow() && !busy && !git.folder().isEmpty()

@@ -106,5 +106,6 @@ private:
 };
 
 [[nodiscard]] bool isDarkPalette();
+[[nodiscard]] QColor mixColors(const QColor &a, const QColor &b, qreal ratio);
 
 #endif // WIDGETS_H

@@ -70,6 +70,7 @@ endif()
 # Find Qt6 components
 find_package(Qt6 REQUIRED COMPONENTS
     Core
+    DBus
     Gui
     Widgets
     LinguistTools
@@ -86,6 +87,7 @@ set(SOURCES
     src/about.cpp
     src/cmd.cpp
     src/git.cpp
+    src/reminder.cpp
     src/schedule.cpp
     src/widgets.cpp
 )
@@ -95,6 +97,7 @@ set(HEADERS
     src/about.h
     src/cmd.h
     src/git.h
+    src/reminder.h
     src/schedule.h
     src/widgets.h
 )
@@ -116,6 +119,7 @@ add_executable(restore-gui
 # Link Qt6 libraries
 target_link_libraries(restore-gui
     Qt6::Core
+    Qt6::DBus
     Qt6::Gui
     Qt6::Widgets
 )

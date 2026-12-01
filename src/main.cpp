@@ -35,6 +35,7 @@
 
 #include "git.h"
 #include "mainwindow.h"
+#include "reminder.h"
 
 #ifndef VERSION
     #define VERSION "?.?.?.?"
@@ -62,7 +63,8 @@ void loadTranslations(QCoreApplication &app)
     Q_UNUSED(app)
 }
 
-void setupParser(QCommandLineParser &parser, const QCommandLineOption &autoOption)
+void setupParser(QCommandLineParser &parser, const QCommandLineOption &autoOption,
+                 const QCommandLineOption &remindOption)
 {
     parser.setApplicationDescription(QObject::tr(
         "Keep checkpoints of a folder and bring back earlier versions of your files.\n\nUses git underneath; if you "
@@ -70,6 +72,7 @@ void setupParser(QCommandLineParser &parser, const QCommandLineOption &autoOptio
     parser.addHelpOption();
     parser.addVersionOption();
     parser.addOption(autoOption);
+    parser.addOption(remindOption);
     parser.addPositionalArgument(QStringLiteral("<dir>"), QObject::tr("Folder to show when the program starts"));
 }
 
@@ -95,7 +98,7 @@ int main(int argc, char *argv[])
     // Scheduled checkpoints run from cron without a display
     bool headless = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::strncmp(argv[i], "--auto-checkpoint", 17) == 0) {
+        if (std::strncmp(argv[i], "--auto-checkpoint", 17) == 0 || std::strcmp(argv[i], "--remind") == 0) {
             headless = true;
         }
     }
@@ -129,10 +132,22 @@ int main(int argc, char *argv[])
                                         QObject::tr("Save a checkpoint of <dir> if anything changed, then exit "
                                                     "(used for automatic checkpoints)"),
                                         QStringLiteral("dir"));
+    const QCommandLineOption remindOption(
+        QStringLiteral("remind"),
+        QObject::tr("Show a reminder if protected folders have changes that were not saved for a while "
+                    "(started at login)"));
     QCommandLineParser parser;
-    setupParser(parser, autoOption);
+    setupParser(parser, autoOption, remindOption);
     parser.process(*app);
 
+    if (parser.isSet(remindOption)) {
+        QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
+        const int delay = qEnvironmentVariableIsSet("RESTORE_GUI_REMIND_DELAY")
+                              ? qEnvironmentVariableIntValue("RESTORE_GUI_REMIND_DELAY")
+                              : 90;
+        Reminder reminder;
+        return reminder.run(delay);
+    }
     if (parser.isSet(autoOption)) {
         // cron mails any output to the user, so only report real problems
         QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Restore GUI reminder
+Comment=Reminds you when a protected folder has changes that were not saved in a checkpoint for a week
+Exec=restore-gui --remind
+Icon=restore-gui
+Terminal=false
+NoDisplay=true
