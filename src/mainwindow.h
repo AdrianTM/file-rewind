@@ -29,10 +29,10 @@
 #include <optional>
 
 #include "git.h"
+#include "widgets.h"
 
 class ElidedLabel;
 class QCheckBox;
-class NotificationBar;
 class QComboBox;
 class QCommandLineParser;
 class QLabel;
@@ -164,6 +164,7 @@ private:
     void findFile();
     [[nodiscard]] QString formatSize(qint64 bytes) const;
     [[nodiscard]] QString restoreWarning() const;
+    void showCheckpointNotice(NotificationBar::Type type, const QString &text);
     [[nodiscard]] QString describeChanges(const QList<FileChange> &changes) const;
     void addRecentFolder(const QString &path);
     void showFailure(const QString &what);

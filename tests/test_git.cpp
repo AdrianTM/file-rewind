@@ -2235,6 +2235,594 @@ private slots:
         QCOMPARE(modeOf(copied), mode_t(0755));
     }
 
+    // ---- CODE_REVIEW item 8: nested Git projects are named, not silently left out ----
+
+    // The folders a checkpoint's warning lists as separate projects (the lines after its first)
+    static QStringList listedProjects(const Git &git)
+    {
+        const QString warning = git.lastWarning();
+        return warning.isEmpty() ? QStringList() : warning.section(QStringLiteral("\n\n"), 0, 0).split('\n').mid(1);
+    }
+    // A Git project with one commit inside folder
+    static void makeProject(const QString &folder)
+    {
+        QVERIFY(QDir().mkpath(folder));
+        runGit(folder, {"init", "-q"});
+        writeFile(folder + "/code.c", "int x;");
+        runGit(folder, {"add", "code.c"});
+        runGit(folder, {"-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"});
+        QVERIFY(!runGit(folder, {"rev-parse", "-q", "--verify", "HEAD"}).trimmed().isEmpty());
+    }
+
+    void nestedProjectsAreReported()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes.txt", "mine");
+        makeProject(dir.path() + "/project");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(listedProjects(git), QStringList {"project"});
+        const QString one = git.checkpoints().first().id;
+        QCOMPARE(git.fileContent(one, "notes.txt"), QByteArray("mine"));
+        QVERIFY(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "ls-tree", one, "project"}).startsWith("160000 commit "));
+
+        // Its files changed, which the checkpoint can't see: still said
+        writeFile(dir.path() + "/project/code.c", "int y;");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::NothingToSave);
+        QCOMPARE(listedProjects(git), QStringList {"project"});
+
+        // Saving only other files: nothing to report about them
+        writeFile(dir.path() + "/notes.txt", "changed");
+        QCOMPARE(git.createCheckpoint("three", Checkpoint::Kind::Manual, {"notes.txt"}), Git::Result::Created);
+        QVERIFY(git.lastWarning().isEmpty());
+
+        // A folder without any
+        QTemporaryDir plain;
+        writeFile(plain.path() + "/a.txt", "a");
+        Git plainGit(plain.path());
+        QCOMPARE(plainGit.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY(plainGit.lastWarning().isEmpty());
+    }
+
+    // Found on disk: also when the folder's own ignore rules hide the project, or git can't name it
+    void hiddenNestedProjectsAreReported()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes.txt", "mine");
+        writeFile(dir.path() + "/.gitignore", "ignored/\n");
+        makeProject(dir.path() + "/ignored");
+        const QString odd = dir.path() + "/odd\nname";
+        QVERIFY(QDir().mkpath(odd));
+        runGit(odd, {"init", "-q"}); // no commit yet
+        writeFile(odd + "/draft.txt", "draft");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(git.lastError(), QString()); // not "could not be read"
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes.txt"), QByteArray("mine"));
+        // (the listing is line-based; the newline in a name shows as one)
+        QCOMPARE(git.lastWarning().section(QStringLiteral("\n\n"), 0, 0).split('\n').mid(1).join('\n'),
+                 QStringLiteral("ignored\nodd\nname"));
+    }
+
+    // A selection: the projects in it are left out (never the whole folder taken instead)
+    void selectedNestedProjectIsLeftOut()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes.txt", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString one = git.checkpoints().first().id;
+        writeFile(dir.path() + "/notes.txt", "new");
+        writeFile(dir.path() + "/other.txt", "not selected");
+        QVERIFY(QDir().mkpath(dir.path() + "/fresh"));
+        runGit(dir.path() + "/fresh", {"init", "-q"});
+        writeFile(dir.path() + "/fresh/draft.txt", "draft");
+        QStringList selection;
+        for (const FileChange &change : git.unsavedChanges()) {
+            if (change.path != "other.txt") {
+                selection << change.path;
+            }
+        }
+        QCOMPARE(selection.size(), 2); // notes.txt and fresh/
+
+        QStringList freshOnly;
+        for (const QString &path : selection) {
+            if (path.startsWith("fresh")) {
+                freshOnly << path;
+            }
+        }
+        QCOMPARE(git.createCheckpoint("only the project", Checkpoint::Kind::Manual, freshOnly),
+                 Git::Result::NothingToSave);
+        QCOMPARE(listedProjects(git), QStringList {"fresh"});
+        QCOMPARE(git.checkpoints().first().id, one);
+
+        QCOMPARE(git.createCheckpoint("two", Checkpoint::Kind::Manual, selection), Git::Result::Created);
+        QCOMPARE(listedProjects(git), QStringList {"fresh"});
+        const QString two = git.checkpoints().first().id;
+        QCOMPARE(git.fileContent(two, "notes.txt"), QByteArray("new"));
+        bool ok = true;
+        QVERIFY(git.fileContent(two, "other.txt", &ok).isEmpty());
+        QVERIFY(!ok); // only the selection
+    }
+
+    // Selected paths are looked at from the top, without following links: a file, a link to a
+    // project elsewhere and a path inside a new project are each handled as what they are
+    void selectedPathsAreCheckedFromTheTop()
+    {
+        QTemporaryDir outside;
+        makeProject(outside.path() + "/elsewhere");
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes", "old");
+        QVERIFY(QDir().mkpath(dir.path() + "/project"));
+        writeFile(dir.path() + "/project/code", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY(git.lastWarning().isEmpty());
+
+        writeFile(dir.path() + "/notes", "new");
+        QCOMPARE(git.createCheckpoint("notes", Checkpoint::Kind::Manual, {"notes"}), Git::Result::Created);
+        QVERIFY(git.lastWarning().isEmpty());
+
+        QVERIFY(QFile::link(outside.path() + "/elsewhere", dir.path() + "/link"));
+        QCOMPARE(git.createCheckpoint("link", Checkpoint::Kind::Manual, {"link"}), Git::Result::Created);
+        QVERIFY(git.lastWarning().isEmpty());
+        QVERIFY(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "ls-tree", "HEAD", "link"}).startsWith("120000 "));
+
+        // project/ becomes a separate project after its files were saved
+        runGit(dir.path() + "/project", {"init", "-q"});
+        runGit(dir.path() + "/project", {"add", "code"});
+        runGit(dir.path() + "/project", {"-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"});
+        const QString before = git.checkpoints().first().id;
+        writeFile(dir.path() + "/project/code", "v2");
+        writeFile(dir.path() + "/notes", "newer");
+        QCOMPARE(git.createCheckpoint("selected", Checkpoint::Kind::Manual, {"project/code", "notes"}),
+                 Git::Result::Created);
+        QCOMPARE(listedProjects(git), QStringList {"project"});
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("newer"));
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "project/code"), QByteArray("v1")); // not v2
+        QCOMPARE(git.createCheckpoint("only inside", Checkpoint::Kind::Manual, {"project/code"}),
+                 Git::Result::NothingToSave);
+        QCOMPARE(listedProjects(git), QStringList {"project"});
+
+        // The whole folder: what it reports is what it saves (older checkpoints keep their copy)
+        QCOMPARE(git.createCheckpoint("whole"), Git::Result::Created);
+        QCOMPARE(listedProjects(git), QStringList {"project"});
+        const QString whole = git.checkpoints().first().id;
+        bool ok = true;
+        QVERIFY(git.fileContent(whole, "project/code", &ok).isEmpty());
+        QVERIFY(!ok);
+        QVERIFY(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "ls-tree", whole, "project"}).startsWith("160000 "));
+        QCOMPARE(git.fileContent(before, "project/code"), QByteArray("v1"));
+    }
+
+    // A committed and a new project together: both named, nothing reported as unreadable; a real
+    // read failure next to them is still reported
+    void mixedNestedProjects()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes", "mine");
+        makeProject(dir.path() + "/committed");
+        QVERIFY(QDir().mkpath(dir.path() + "/fresh"));
+        runGit(dir.path() + "/fresh", {"init", "-q"});
+        writeFile(dir.path() + "/fresh/draft", "draft");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(git.lastError(), QString());
+        QCOMPARE(listedProjects(git), (QStringList {"committed", "fresh"}));
+
+        if (getuid() == 0) {
+            return; // root reads everything
+        }
+        writeFile(dir.path() + "/secret", "key");
+        setMode(dir.path() + "/secret", 0000);
+        writeFile(dir.path() + "/notes", "changed");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        setMode(dir.path() + "/secret", 0600);
+        QVERIFY(git.lastError().contains("secret"));
+        QVERIFY(!git.lastError().contains("fresh"));
+        QCOMPARE(listedProjects(git), (QStringList {"committed", "fresh"}));
+    }
+
+    // A restore never changes files inside a folder that has become a separate project (nothing
+    // could undo it); restoring other files still works
+    void restoreRefusesChangesInNestedProjects()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/outer/project"));
+        writeFile(dir.path() + "/outer/project/code", "v1");
+        writeFile(dir.path() + "/outer/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("base"), Git::Result::Created);
+        const Checkpoint base = git.checkpoints().first();
+        runGit(dir.path() + "/outer/project", {"init", "-q"});
+        runGit(dir.path() + "/outer/project", {"add", "code"});
+        runGit(dir.path() + "/outer/project", {"-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"});
+        writeFile(dir.path() + "/outer/project/code", "unsaved edit");
+        writeFile(dir.path() + "/outer/notes", "new");
+
+        QVERIFY(!git.restoreFolder(base));
+        QVERIFY(git.lastError().contains("outer/project"));
+        QVERIFY(!git.restoreFiles(base, {"outer/project/code"}));
+        QVERIFY(!git.restoreFiles(base, {"outer"}));
+        QCOMPARE(readFile(dir.path() + "/outer/project/code"), QByteArray("unsaved edit"));
+        // ...also after a checkpoint has stopped tracking the project's files
+        QCOMPARE(git.createCheckpoint("now"), Git::Result::Created);
+        QVERIFY(!git.restoreFolder(base));
+        QCOMPARE(readFile(dir.path() + "/outer/project/code"), QByteArray("unsaved edit"));
+
+        QVERIFY2(git.restoreFiles(base, {"outer/notes"}), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/outer/notes"), QByteArray("old"));
+    }
+
+    // The safety checkpoint before a restore never changes what is staged, even when it fails
+    void failedSafetyCheckpointKeepsTheIndex()
+    {
+        QTemporaryDir dir;
+        initRepo(dir.path());
+        QVERIFY(QDir().mkpath(dir.path() + "/project"));
+        writeFile(dir.path() + "/project/code", "v1");
+        writeFile(dir.path() + "/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/project/code", "staged");
+        runGit(dir.path(), {"add", "project/code"});
+        writeFile(dir.path() + "/project/code", "working");
+        runGit(dir.path() + "/project", {"init", "-q"}); // no commit yet
+        writeFile(dir.path() + "/notes", "new");
+
+        QVERIFY(!git.restoreFolder(one)); // refused: it would change project/
+        QCOMPARE(runGit(dir.path(), {"show", ":project/code"}), QByteArray("staged"));
+        // A restore of other files: its safety checkpoint (the whole folder) saves the file's current
+        // bytes as before, and never drops it from the index
+        QString safety;
+        QVERIFY2(git.restoreFiles(one, {"notes"}, &safety), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/notes"), QByteArray("old"));
+        QCOMPARE(git.fileContent(safety, "project/code"), QByteArray("working"));
+        QCOMPARE(runGit(dir.path(), {"show", ":project/code"}), QByteArray("working"));
+        QCOMPARE(readFile(dir.path() + "/project/code"), QByteArray("working"));
+    }
+
+    // A selected folder: projects found below it are left out like anywhere else
+    void selectedParentLeavesNestedProjectsOut()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/outer/project"));
+        writeFile(dir.path() + "/outer/project/code", "v1");
+        writeFile(dir.path() + "/outer/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        runGit(dir.path() + "/outer/project", {"init", "-q"});
+        runGit(dir.path() + "/outer/project", {"add", "code"});
+        runGit(dir.path() + "/outer/project", {"-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"});
+        writeFile(dir.path() + "/outer/project/code", "v2");
+        writeFile(dir.path() + "/outer/notes", "new");
+        QCOMPARE(git.createCheckpoint("outer", Checkpoint::Kind::Manual, {"outer"}), Git::Result::Created);
+        QCOMPARE(listedProjects(git), QStringList {"outer/project"});
+        const QString id = git.checkpoints().first().id;
+        QCOMPARE(git.fileContent(id, "outer/notes"), QByteArray("new"));
+        QCOMPARE(git.fileContent(id, "outer/project/code"), QByteArray("v1")); // its earlier copy, not v2
+    }
+
+    // Something named .git that isn't a repository is ordinary content
+    void strayGitMarkersAreContent()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/junkfile"));
+        writeFile(dir.path() + "/junkfile/.git", "junk");
+        writeFile(dir.path() + "/junkfile/a.txt", "a");
+        QVERIFY(QDir().mkpath(dir.path() + "/emptydir/.git"));
+        writeFile(dir.path() + "/emptydir/b.txt", "b");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY2(git.lastWarning().isEmpty(), qPrintable(git.lastWarning()));
+        const QString id = git.checkpoints().first().id;
+        QCOMPARE(git.fileContent(id, "junkfile/a.txt"), QByteArray("a"));
+        QCOMPARE(git.fileContent(id, "emptydir/b.txt"), QByteArray("b"));
+    }
+
+    // A checkpoint's file where a project (or a folder above it) now is: refused, the project and
+    // its history stay
+    void restoreNeverReplacesAProject_data()
+    {
+        QTest::addColumn<QString>("fileInCheckpoint"); // what the checkpoint has as a file
+        QTest::addColumn<QString>("project");
+        QTest::newRow("at the project") << "project" << "project";
+        QTest::newRow("above it") << "outer" << "outer/project";
+    }
+    void restoreNeverReplacesAProject()
+    {
+        QFETCH(QString, fileInCheckpoint);
+        QFETCH(QString, project);
+        QTemporaryDir dir;
+        writeFile(dir.path() + '/' + fileInCheckpoint, "a file");
+        writeFile(dir.path() + "/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QFile::remove(dir.path() + '/' + fileInCheckpoint));
+        const QString repo = dir.path() + '/' + project;
+        makeProject(repo);
+        runGit(repo, {"rm", "-q", "code.c"});
+        runGit(repo, {"-c", "commit.gpgsign=false", "commit", "-q", "-m", "removed"});
+        QCOMPARE(runGit(repo, {"rev-list", "--count", "HEAD"}).trimmed(), QByteArray("2"));
+        writeFile(dir.path() + "/notes", "new");
+
+        QVERIFY(!git.restoreFolder(one));
+        QVERIFY(!git.restoreFiles(one, {fileInCheckpoint}));
+        QCOMPARE(runGit(repo, {"rev-list", "--count", "HEAD"}).trimmed(), QByteArray("2"));
+        QVERIFY(QFileInfo(repo + "/.git").isDir());
+        QVERIFY2(git.restoreFiles(one, {"notes"}), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/notes"), QByteArray("old"));
+    }
+
+    // The same project in both checkpoints: restoring the folder leaves it (and its unsaved work) alone
+    void unchangedProjectIsLeftAlone()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes", "old");
+        makeProject(dir.path() + "/project");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/notes", "new");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        writeFile(dir.path() + "/project/code.c", "unsaved");
+        QVERIFY2(git.restoreFolder(one), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/notes"), QByteArray("old"));
+        QCOMPARE(readFile(dir.path() + "/project/code.c"), QByteArray("unsaved"));
+    }
+
+    // A .git that can't be told apart (here a link) counts as a project for restores
+    void undecidedProjectIsProtected()
+    {
+        QTemporaryDir outside;
+        makeProject(outside.path() + "/real");
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/project"));
+        writeFile(dir.path() + "/project/code", "v1");
+        writeFile(dir.path() + "/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QFile::link(outside.path() + "/real/.git", dir.path() + "/project/.git"));
+        writeFile(dir.path() + "/project/code", "edited");
+        writeFile(dir.path() + "/notes", "new");
+        QVERIFY(!git.restoreFolder(one));
+        QVERIFY(!git.restoreFiles(one, {"project/code"}));
+        QCOMPARE(readFile(dir.path() + "/project/code"), QByteArray("edited"));
+        QVERIFY2(git.restoreFiles(one, {"notes"}), qPrintable(git.lastError()));
+        QVERIFY(git.createCheckpoint("two") != Git::Result::Failed);
+        QVERIFY(git.lastWarning().endsWith("\nproject"));
+    }
+
+    // Past a .git that isn't a repository, projects further down are still found
+    void projectBelowAStrayMarker()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/outer/project"));
+        writeFile(dir.path() + "/outer/project/code.c", "v1");
+        writeFile(dir.path() + "/outer/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("base"), Git::Result::Created);
+        const Checkpoint base = git.checkpoints().first();
+        writeFile(dir.path() + "/outer/.git", "junk");
+        runGit(dir.path() + "/outer/project", {"init", "-q"});
+        runGit(dir.path() + "/outer/project", {"add", "code.c"});
+        runGit(dir.path() + "/outer/project", {"-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"});
+        writeFile(dir.path() + "/outer/project/code.c", "v2");
+        writeFile(dir.path() + "/outer/notes", "new");
+        QCOMPARE(git.createCheckpoint("outer", Checkpoint::Kind::Manual, {"outer"}), Git::Result::Created);
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "outer/notes"), QByteArray("new"));
+        QCOMPARE(listedProjects(git), QStringList {"outer/project"});
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "outer/project/code.c"), QByteArray("v1"));
+        QVERIFY(!git.restoreFiles(base, {"outer/project/code.c"}));
+        QCOMPARE(readFile(dir.path() + "/outer/project/code.c"), QByteArray("v2"));
+    }
+
+    // Through the helper: a project whose .git file can't be read is protected like a project
+    void helperUndecidedProjectIsProtected()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        QTemporaryDir outside;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        QVERIFY(QDir().mkpath(dir.path() + "/project"));
+        writeFile(dir.path() + "/project/code", "v1");
+        writeFile(dir.path() + "/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        runGit(dir.path() + "/project", {"init", "-q", "--separate-git-dir", outside.path() + "/project.git"});
+        QVERIFY(QFileInfo(dir.path() + "/project/.git").isFile());
+        writeFile(dir.path() + "/project/code", "edited");
+        writeFile(dir.path() + "/notes", "new");
+        QVERIFY(!git.restoreFolder(one));
+        QCOMPARE(readFile(dir.path() + "/project/code"), QByteArray("edited"));
+        QVERIFY2(git.restoreFiles(one, {"notes"}), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/notes"), QByteArray("old"));
+    }
+
+    // A registered submodule with recursion turned on in the repository: a restore still never
+    // checks it out (its HEAD and unsaved edits stay)
+    void restoreNeverRecursesIntoSubmodules_data()
+    {
+        QTest::addColumn<bool>("wholeFolder");
+        QTest::newRow("whole folder") << true;
+        QTest::newRow("files") << false;
+    }
+    void restoreNeverRecursesIntoSubmodules()
+    {
+        QFETCH(bool, wholeFolder);
+        QTemporaryDir dir;
+        initRepo(dir.path());
+        runGit(dir.path(), {"config", "submodule.recurse", "true"});
+        makeProject(dir.path() + "/mod");
+        writeFile(dir.path() + "/.gitmodules", "[submodule \"mod\"]\n\tpath = mod\n\turl = ./mod\n");
+        runGit(dir.path(), {"config", "submodule.mod.url", dir.path() + "/mod"});
+        runGit(dir.path(), {"config", "submodule.mod.active", "true"});
+        writeFile(dir.path() + "/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("base"), Git::Result::Created);
+        const Checkpoint base = git.checkpoints().first();
+        writeFile(dir.path() + "/mod/code.c", "v2");
+        runGit(dir.path() + "/mod", {"-c", "commit.gpgsign=false", "commit", "-q", "-am", "v2"});
+        const QByteArray v2 = runGit(dir.path() + "/mod", {"rev-parse", "HEAD"});
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        writeFile(dir.path() + "/mod/code.c", "dirty");
+        writeFile(dir.path() + "/notes", "new");
+
+        const bool ok = wholeFolder ? git.restoreFolder(base) : git.restoreFiles(base, {"mod", "notes"});
+        QVERIFY2(ok, qPrintable(git.lastError()));
+        QCOMPARE(runGit(dir.path() + "/mod", {"rev-parse", "HEAD"}), v2);
+        QCOMPARE(readFile(dir.path() + "/mod/code.c"), QByteArray("dirty"));
+        QCOMPARE(readFile(dir.path() + "/notes"), QByteArray("old"));
+    }
+
+    // A project whose .git can be entered but not listed is still recognised
+    void unlistableProjectIsRecognised()
+    {
+        if (getuid() == 0) {
+            QSKIP("root can list every folder");
+        }
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/project"));
+        writeFile(dir.path() + "/project/code.c", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("base"), Git::Result::Created);
+        const Checkpoint base = git.checkpoints().first();
+        runGit(dir.path() + "/project", {"init", "-q"});
+        writeFile(dir.path() + "/project/code.c", "dirty");
+        setMode(dir.path() + "/project/.git", 0111);
+        const bool restored = git.restoreFolder(base);
+        setMode(dir.path() + "/project/.git", 0755);
+        QVERIFY(!restored);
+        QCOMPARE(readFile(dir.path() + "/project/code.c"), QByteArray("dirty"));
+    }
+
+    // A selection with a folder that may be a project: left out, the rest saved, the doubt said
+    void selectedUndecidedProjectIsLeftOut()
+    {
+        QTemporaryDir outside;
+        QVERIFY(QDir().mkpath(outside.path() + "/unborn"));
+        runGit(outside.path() + "/unborn", {"init", "-q"});
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY(QDir().mkpath(dir.path() + "/mod"));
+        QVERIFY(QFile::link(outside.path() + "/unborn/.git", dir.path() + "/mod/.git"));
+        writeFile(dir.path() + "/mod/draft", "draft");
+        writeFile(dir.path() + "/notes", "new");
+        QStringList selection;
+        for (const FileChange &change : git.unsavedChanges()) {
+            selection << change.path;
+        }
+        QCOMPARE(git.createCheckpoint("two", Checkpoint::Kind::Manual, selection), Git::Result::Created);
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("new"));
+        QVERIFY(git.lastWarning().contains("could not check"));
+        QVERIFY(git.lastWarning().endsWith("\nmod"));
+    }
+
+    // A folder that can be entered but not listed hides its .git from the folder listing: the
+    // restore looks it up by name on the way to what it changes
+    void projectInUnlistableFolder()
+    {
+        if (getuid() == 0) {
+            QSKIP("root can list every folder");
+        }
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/mod"));
+        writeFile(dir.path() + "/mod/code", "v1");
+        writeFile(dir.path() + "/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("base"), Git::Result::Created);
+        const Checkpoint base = git.checkpoints().first();
+        runGit(dir.path() + "/mod", {"init", "-q"});
+        writeFile(dir.path() + "/mod/code", "dirty");
+        writeFile(dir.path() + "/notes", "new");
+        setMode(dir.path() + "/mod", 0300);
+        const bool whole = git.restoreFolder(base);
+        const QString wholeError = git.lastError();
+        const bool selected = git.restoreFiles(base, {"mod"});
+        setMode(dir.path() + "/mod", 0755);
+        QVERIFY(!whole);
+        QVERIFY(!selected);
+        QCOMPARE(readFile(dir.path() + "/mod/code"), QByteArray("dirty"));
+        QVERIFY2(wholeError.contains("mod"), qPrintable(wholeError));
+        QVERIFY2(git.restoreFiles(base, {"notes"}), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/notes"), QByteArray("old"));
+    }
+
+    // A selected project whose .git can't be looked into: undecided, left out, the rest saved
+    void selectedProjectWithClosedGitFolder()
+    {
+        if (getuid() == 0) {
+            QSKIP("root can look into every folder");
+        }
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY(QDir().mkpath(dir.path() + "/mod"));
+        runGit(dir.path() + "/mod", {"init", "-q"});
+        writeFile(dir.path() + "/mod/draft", "draft");
+        writeFile(dir.path() + "/notes", "new");
+        setMode(dir.path() + "/mod/.git", 0000);
+        const Git::Result result = git.createCheckpoint("two", Checkpoint::Kind::Manual, {"mod/", "notes"});
+        const QString warning = git.lastWarning();
+        setMode(dir.path() + "/mod/.git", 0755);
+        QCOMPARE(result, Git::Result::Created);
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("new"));
+        QVERIFY2(warning.endsWith("\nmod"), qPrintable(warning));
+    }
+
+    // One .git that can't be looked into makes only its own folder undecided
+    void closedGitFolderNextToAStrayOne()
+    {
+        if (getuid() == 0) {
+            QSKIP("root can look into every folder");
+        }
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/group/docs"));
+        writeFile(dir.path() + "/group/notes", "old");
+        writeFile(dir.path() + "/group/docs/report", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY(QDir().mkpath(dir.path() + "/group/mod"));
+        runGit(dir.path() + "/group/mod", {"init", "-q"});
+        QVERIFY(QDir().mkpath(dir.path() + "/group/docs/.git")); // empty: not a repository
+        writeFile(dir.path() + "/group/notes", "new");
+        writeFile(dir.path() + "/group/docs/report", "new");
+        setMode(dir.path() + "/group/mod/.git", 0000);
+        const Git::Result result = git.createCheckpoint("two", Checkpoint::Kind::Manual, {"group"});
+        const QString warning = git.lastWarning();
+        setMode(dir.path() + "/group/mod/.git", 0755);
+        QCOMPARE(result, Git::Result::Created);
+        const QString id = git.checkpoints().first().id;
+        QCOMPARE(git.fileContent(id, "group/notes"), QByteArray("new"));
+        QCOMPARE(git.fileContent(id, "group/docs/report"), QByteArray("new"));
+        QVERIFY2(warning.endsWith(":\ngroup/mod"), qPrintable(warning));
+    }
+
+    // Through the helper (system folders): a selected file is probed as a file
+    void helperSelectedFileCheckpoint()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/notes", "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        writeFile(dir.path() + "/notes", "new");
+        QCOMPARE(git.createCheckpoint("notes", Checkpoint::Kind::Manual, {"notes"}), Git::Result::Created);
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("new"));
+    }
+
     // Through the helper: the steps of one restore need the caller's same lock, not a later one,
     // and git's restore can't be run on its own
     void helperRestoreStepsNeedTheSameLock()

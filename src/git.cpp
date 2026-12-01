@@ -475,6 +475,9 @@ CmdResult Git::git(const QStringList &args, const QByteArray &input)
                           QStringLiteral("-c"), QStringLiteral("core.quotepath=off"),
                           QStringLiteral("-c"), QStringLiteral("core.hooksPath=/dev/null"),
                           QStringLiteral("-c"), QStringLiteral("commit.gpgsign=false"),
+                          QStringLiteral("-c"), QStringLiteral("advice.addEmbeddedRepo=false"),
+                          // a separate project inside the folder is never checked out or changed
+                          QStringLiteral("-c"), QStringLiteral("submodule.recurse=false"),
                           QStringLiteral("-c"), QStringLiteral("user.name=") + name,
                           QStringLiteral("-c"), QStringLiteral("user.email=") + email,
                           QStringLiteral("--no-optional-locks"),
@@ -977,7 +980,379 @@ QString Git::commitMessage(const QString &label, Checkpoint::Kind kind)
     return subject + QStringLiteral("\n\n") + kindTrailer + QStringLiteral(": ") + kindToString(kind) + '\n';
 }
 
+namespace
+{
+bool parseMetadata(const QByteArray &data, Git::Metadata *map); // below, with the other metadata code
+int openParent(const QByteArray &root, const QByteArray &rel, QByteArray *leaf); // below
+} // namespace
+
+// Folders inside the checked scope (the whole folder, or the selected paths) that are Git projects of
+// their own: they hold a ".git". git keeps such a folder only as a reference to that project (or,
+// before its first commit, not at all), so its files are never in a checkpoint. Found on disk, by
+// NUL-separated listings, whatever the ignore rules say. *complete is false if some folder could
+// not be looked into.
+bool Git::projectRoots(const QStringList &files, QStringList *roots, QStringList *uncertain, bool *complete, bool walk)
+{
+    roots->clear();
+    uncertain->clear();
+    *complete = true;
+    QHash<QByteArray, char> known;      // entries seen (relative path -> find's type letter)
+    QHash<QByteArray, char> candidates; // folder -> type of the ".git" in it
+    QHash<QByteArray, int> kinds;       // candidate folder -> 1 a repository, 0 not, -1 can't tell
+
+    // A real repository: a .git folder with HEAD, objects/ and refs/, or a .git file that points to
+    // one ("gitdir: ..."). Anything else named .git is ordinary content. A link named .git (not
+    // followed), or a .git file this program can't read (root's folders), can't be told.
+    auto classify = [&](const QByteArray &folder, char gitType) {
+        const QByteArray git = folder + "/.git";
+        if (gitType == 'd') {
+            const char head = known.value(git + "/HEAD");
+            return (head == 'f' || head == 'l') && known.value(git + "/objects") == 'd'
+                           && known.value(git + "/refs") == 'd'
+                       ? 1
+                       : 0;
+        }
+        if (gitType != 'f' || elevate) {
+            return gitType == 'f' || gitType == 'l' ? -1 : 0;
+        }
+        QByteArray leaf;
+        const int dir = openParent(QFile::encodeName(workTree), git, &leaf);
+        const int fd = dir < 0 ? -1 : ::openat(dir, leaf.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        char start[8] = {};
+        const ssize_t n = fd < 0 ? -1 : ::read(fd, start, sizeof start);
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        if (dir >= 0) {
+            ::close(dir);
+        }
+        return n < 0 ? -1 : (n == sizeof start && QByteArray(start, sizeof start) == "gitdir: " ? 1 : 0);
+    };
+    auto noteListing = [&](const QByteArray &prefix, const QList<QPair<char, QByteArray>> &entries) {
+        for (const auto &[type, inside] : entries) {
+            const QByteArray path = prefix.isEmpty() ? inside : prefix + '/' + inside;
+            known.insert(path, type);
+            if (path.endsWith("/.git")) {
+                candidates.insert(path.chopped(5), type);
+            }
+        }
+    };
+    // Looks up entries by exact name; those that can't be looked at are returned in *failed
+    // (a cancelled password prompt fails the whole search)
+    auto probeEach = [&](const QList<QByteArray> &paths, QHash<QByteArray, char> *types, QList<QByteArray> *failed) {
+        if (paths.isEmpty() || probePaths(paths, types)) {
+            return true;
+        }
+        if (authCancelled) {
+            return false;
+        }
+        for (const QByteArray &path : paths) {
+            if (!probePaths({path}, types)) {
+                if (authCancelled) {
+                    return false;
+                }
+                *failed << path;
+            }
+        }
+        error.clear();
+        return true;
+    };
+    QSet<QByteArray> unprobed; // .git folders whose contents can't be looked at even by name
+    auto classifyAll = [&]() {
+        // A .git folder that could be entered but not listed: what makes it a repository is looked
+        // up by exact name
+        QList<QByteArray> missing;
+        for (auto it = candidates.cbegin(); it != candidates.cend(); ++it) {
+            const QByteArray git = it.key() + "/.git";
+            if (it.value() == 'd' && !kinds.contains(it.key())
+                && !(known.contains(git + "/HEAD") && known.contains(git + "/objects") && known.contains(git + "/refs"))) {
+                missing << git + "/HEAD" << git + "/objects" << git + "/refs";
+            }
+        }
+        QHash<QByteArray, char> found;
+        QList<QByteArray> failed;
+        if (!probeEach(missing, &found, &failed)) {
+            return false;
+        }
+        known.insert(found);
+        for (const QByteArray &path : std::as_const(failed)) { // "<folder>/.git/<name>": undecided
+            unprobed.insert(path.left(path.lastIndexOf("/.git/")));
+        }
+        for (auto it = candidates.cbegin(); it != candidates.cend(); ++it) {
+            if (!kinds.contains(it.key())) {
+                kinds.insert(it.key(), unprobed.contains(it.key()) ? -1 : classify(it.key(), it.value()));
+            }
+        }
+        return true;
+    };
+    // Real or undecided: the folder is (or may be) another project, so nothing below it counts
+    auto isBoundary = [&](const QByteArray &folder) { return kinds.value(folder, 0) != 0; };
+
+    if (files.isEmpty()) {
+        CmdResult result;
+        if (elevate) {
+            result = Cmd::runHelper({QStringLiteral("metadata"), repoDir, workTree});
+        } else {
+            result = Cmd::run(QStringLiteral("/usr/bin/env"),
+                              {QStringLiteral("LC_ALL=C"), QStringLiteral("/usr/bin/find"), QStringLiteral("-P"),
+                               QStringLiteral("."), QStringLiteral("("), QStringLiteral("-path"),
+                               QStringLiteral("./.git"), QStringLiteral("-prune"), QStringLiteral(")"),
+                               QStringLiteral("-o"), QStringLiteral("-printf"), QStringLiteral("%m %U %G %y %P\\0")},
+                              {}, workTree);
+        }
+        Metadata listed;
+        if (result.authCancelled || (result.exitCode != 0 && result.exitCode != 1) || !parseMetadata(result.out, &listed)) {
+            setError(result);
+            return false;
+        }
+        *complete = result.exitCode == 0;
+        QList<QPair<char, QByteArray>> entries;
+        for (auto it = listed.cbegin(); it != listed.cend(); ++it) {
+            entries.append({it.value().type, it.key()});
+        }
+        noteListing({}, entries);
+        if (!classifyAll()) {
+            return false;
+        }
+    } else {
+        // Each selected path and the folders above it, shallowest first, one level at a time
+        // without following links. A ".git" is only looked for in a real folder; the descent
+        // stops at a file, a link, or a folder that is (or may be) another project, and goes on
+        // past anything named .git that is not a repository.
+        QList<QByteArray> selected;
+        for (const QString &file : files) {
+            QByteArray path = file.toUtf8();
+            while (path.endsWith('/')) {
+                path.chop(1);
+            }
+            selected << path;
+        }
+        for (int depth = 1;; ++depth) {
+            QList<QByteArray> level;
+            for (const QByteArray &path : std::as_const(selected)) {
+                const QList<QByteArray> parts = path.split('/');
+                if (parts.size() < depth) {
+                    continue;
+                }
+                const QByteArray prefix = parts.mid(0, depth).join('/');
+                const QByteArray parent = parts.mid(0, depth - 1).join('/');
+                const bool reachable = depth == 1 || (known.value(parent) == 'd' && !isBoundary(parent));
+                if (reachable && !known.contains(prefix) && !level.contains(prefix)) {
+                    level << prefix;
+                }
+            }
+            if (level.isEmpty()) {
+                break;
+            }
+            QHash<QByteArray, char> probed;
+            if (!probePaths(level, &probed)) {
+                return false;
+            }
+            QList<QByteArray> gits;
+            for (const QByteArray &prefix : std::as_const(level)) {
+                known.insert(prefix, probed.value(prefix, 0));
+                if (probed.value(prefix) == 'd') {
+                    gits << prefix + "/.git";
+                }
+            }
+            QHash<QByteArray, char> gitTypes;
+            QList<QByteArray> failed;
+            if (!probeEach(gits, &gitTypes, &failed)) {
+                return false;
+            }
+            for (const QByteArray &git : std::as_const(failed)) { // a folder that can't be searched
+                kinds.insert(git.chopped(5), -1);
+            }
+            QList<QByteArray> inside; // what makes a .git folder a repository
+            for (auto it = gitTypes.cbegin(); it != gitTypes.cend(); ++it) {
+                known.insert(it.key(), it.value());
+                candidates.insert(it.key().chopped(5), it.value());
+                if (it.value() == 'd') {
+                    inside << it.key() + "/HEAD" << it.key() + "/objects" << it.key() + "/refs";
+                }
+            }
+            QHash<QByteArray, char> insideTypes;
+            failed.clear();
+            if (!probeEach(inside, &insideTypes, &failed)) {
+                return false;
+            }
+            known.insert(insideTypes);
+            for (const QByteArray &path : std::as_const(failed)) { // "<folder>/.git/<name>"
+                const QByteArray folder = path.left(path.lastIndexOf("/.git/"));
+                if (!kinds.contains(folder)) {
+                    kinds.insert(folder, -1);
+                }
+            }
+            if (!classifyAll()) { // before the next level: it decides how far to go
+                return false;
+            }
+        }
+        for (const QByteArray &path : std::as_const(selected)) {
+            const QList<QByteArray> parts = path.split('/');
+            bool stop = false;
+            for (int depth = 1; depth <= parts.size() && !stop; ++depth) {
+                const QByteArray prefix = parts.mid(0, depth).join('/');
+                stop = known.value(prefix) != 'd' || isBoundary(prefix);
+            }
+            if (!stop && walk) { // a selected real folder: projects inside it
+                const CmdResult walked = findWalk(QString::fromUtf8(path));
+                if (walked.authCancelled || (walked.exitCode != 0 && walked.exitCode != 1)) {
+                    setError(walked);
+                    return false;
+                }
+                *complete = *complete && walked.exitCode == 0;
+                const QList<QByteArray> fields = walked.out.split('\0'); // type, path inside
+                QList<QPair<char, QByteArray>> entries;
+                for (qsizetype f = 0; f + 1 < fields.size(); f += 2) {
+                    entries.append({fields.at(f).isEmpty() ? '\0' : fields.at(f).at(0), fields.at(f + 1)});
+                }
+                noteListing(path, entries);
+                if (!classifyAll()) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Only the outermost (anything inside a real or undecided project is part of it)
+    for (auto it = kinds.cbegin(); it != kinds.cend(); ++it) {
+        if (it.value() == 0) {
+            continue;
+        }
+        bool inside = false;
+        for (auto other = kinds.cbegin(); other != kinds.cend() && !inside; ++other) {
+            inside = other.value() != 0 && other.key() != it.key() && it.key().startsWith(other.key() + '/');
+        }
+        if (!inside) {
+            (it.value() > 0 ? roots : uncertain)->append(QString::fromUtf8(it.key()));
+        }
+    }
+    roots->sort();
+    uncertain->sort();
+    *complete = *complete && uncertain->isEmpty();
+    return true;
+}
+
+// A restore never writes into, or removes from, a folder that is now a separate Git project: its
+// files are in no checkpoint (the safety checkpoint can't save them), so that couldn't be undone.
+// Touched are the entries of the target and of the index (what git compares and removes) that are
+// both in the restore's scope and inside such a folder.
+bool Git::checkNestedProjects(const Checkpoint &target, const QStringList &files)
+{
+    QStringList roots;
+    QStringList uncertain;
+    bool complete = true;
+    if (!projectRoots(files, &roots, &uncertain, &complete)) {
+        return false;
+    }
+    roots += uncertain; // until they can be told apart, treated as projects
+    auto inScope = [&](const QByteArray &path) {
+        if (files.isEmpty()) {
+            return true;
+        }
+        for (const QString &file : files) {
+            QByteArray selected = file.toUtf8();
+            while (selected.endsWith('/')) {
+                selected.chop(1);
+            }
+            if (path == selected || path.startsWith(selected + '/')) {
+                return true;
+            }
+        }
+        return false;
+    };
+    bool ok = false;
+    const QHash<QByteArray, char> targetEntries = treeTypes(target.id, files, &ok);
+    if (!ok) {
+        return false;
+    }
+    const CmdResult tracked = git({QStringLiteral("ls-files"), QStringLiteral("-z"), QStringLiteral("--cached")});
+    if (!tracked.ok()) {
+        setError(tracked);
+        return false;
+    }
+    QList<QByteArray> touched = targetEntries.keys();
+    touched += tracked.out.split('\0');
+    if (!complete) {
+        // Some folders could not be listed: every folder on the way to what the restore touches is
+        // looked up by exact name; one that can't be looked at stops the restore
+        QSet<QByteArray> folders;
+        for (const QByteArray &path : std::as_const(touched)) {
+            const qsizetype slash = path.lastIndexOf('/');
+            if (slash > 0 && inScope(path)) {
+                folders.insert(path.left(slash));
+            }
+        }
+        QStringList paths;
+        for (const QByteArray &folder : std::as_const(folders)) {
+            paths << QString::fromUtf8(folder);
+        }
+        QStringList more;
+        QStringList moreUncertain;
+        bool moreComplete = true;
+        if (!paths.isEmpty() && !projectRoots(paths, &more, &moreUncertain, &moreComplete, false)) {
+            return false;
+        }
+        for (const QString &root : more + moreUncertain) {
+            if (!roots.contains(root)) {
+                roots << root;
+            }
+        }
+    }
+    if (roots.isEmpty()) {
+        return true;
+    }
+    QStringList blocked;
+    for (const QString &root : std::as_const(roots)) {
+        const QByteArray folder = root.toUtf8();
+        bool hit = false;
+        // anything the restore writes, compares or removes inside it
+        for (const QByteArray &path : std::as_const(touched)) {
+            hit = hit || (path.startsWith(folder + '/') && inScope(path));
+        }
+        // a file or link of the checkpoint where it, or a folder above it, is (that replaces it)
+        for (auto it = targetEntries.cbegin(); it != targetEntries.cend() && !hit; ++it) {
+            hit = inScope(it.key())
+                  && ((it.key() == folder && it.value() != 'g') || folder.startsWith(it.key() + '/'));
+        }
+        if (hit) {
+            blocked << root;
+        }
+    }
+    if (!blocked.isEmpty()) {
+        error = tr("Nothing was restored, because these folders are (or may be) separate Git projects, and the "
+                   "restore would change files in them that no checkpoint holds (so it could not be undone):")
+                + '\n' + blocked.join('\n');
+        return false;
+    }
+    return true;
+}
+
 Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, const QStringList &files)
+{
+    const Result result = saveCheckpoint(label, kind, files);
+    warning.clear();
+    if (result != Result::Failed) {
+        QStringList notes;
+        if (!excludedProjects.isEmpty()) {
+            notes << tr("These folders are separate Git projects, so their files are not saved in checkpoints "
+                        "(save them in their own project, or move them out of this folder):")
+                         + '\n' + excludedProjects.join('\n');
+        }
+        if (!uncertainProjects.isEmpty()) {
+            notes << tr("These folders may be separate Git projects (Restore GUI could not check), whose files "
+                        "would not be saved:")
+                         + '\n' + uncertainProjects.join('\n');
+        } else if (!projectsChecked) {
+            notes << tr("Some folders could not be looked into, so separate Git projects in them (whose files "
+                        "are not saved) may not be listed.");
+        }
+        warning = notes.join(QStringLiteral("\n\n"));
+    }
+    return result;
+}
+
+Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, const QStringList &files)
 {
     error.clear();
     if (!folderExists()) {
@@ -997,13 +1372,143 @@ Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, c
     }
     const bool firstCheckpoint = headId().isEmpty();
 
+    // Separate Git projects in the scope, found under this lock for this very checkpoint; a
+    // selection never includes them (and is never widened to the whole folder without them)
+    excludedProjects.clear();
+    uncertainProjects.clear();
+    if (!projectRoots(files, &excludedProjects, &uncertainProjects, &projectsChecked)) {
+        return Result::Failed;
+    }
+    QStringList selection;
+    for (const QString &file : files) {
+        QString path = file;
+        while (path.endsWith('/')) {
+            path.chop(1);
+        }
+        bool excluded = false;
+        for (const QString &root : excludedProjects + uncertainProjects) {
+            excluded = excluded || path == root || path.startsWith(root + '/');
+        }
+        if (!excluded) {
+            selection << file;
+        }
+    }
+    // A selected folder with separate projects below it: everything in it except them (git would
+    // otherwise commit the working copy of every file it tracks there)
+    QStringList expanded;
+    QByteArrayList tracked;
+    QByteArrayList untracked;
+    bool listed = false;
+    for (const QString &file : std::as_const(selection)) {
+        QString path = file;
+        while (path.endsWith('/')) {
+            path.chop(1);
+        }
+        QStringList inner;
+        for (const QString &root : excludedProjects + uncertainProjects) {
+            if (root.startsWith(path + '/')) {
+                inner << root;
+            }
+        }
+        if (inner.isEmpty()) {
+            expanded << file;
+            continue;
+        }
+        if (!listed) {
+            const CmdResult cached = git({QStringLiteral("ls-files"), QStringLiteral("-z"), QStringLiteral("--cached")});
+            const CmdResult others = git({QStringLiteral("ls-files"), QStringLiteral("-z"), QStringLiteral("--others"),
+                                          QStringLiteral("--exclude-standard")});
+            if (!cached.ok() || !others.ok()) {
+                setError(cached.ok() ? others : cached);
+                return Result::Failed;
+            }
+            tracked = cached.out.split('\0');
+            untracked = others.out.split('\0');
+            listed = true;
+        }
+        QByteArrayList candidates = tracked + untracked;
+        if (!firstCheckpoint) { // also what the latest checkpoint has there (removals)
+            bool ok = false;
+            candidates += treeTypes(QStringLiteral("HEAD"), {path}, &ok).keys();
+            if (!ok) {
+                return Result::Failed;
+            }
+        }
+        const QByteArray prefix = path.toUtf8() + '/';
+        for (const QByteArray &candidate : std::as_const(candidates)) {
+            bool outside = candidate.startsWith(prefix);
+            for (const QString &root : std::as_const(inner)) {
+                outside = outside && candidate != root.toUtf8() && !candidate.startsWith(root.toUtf8() + '/');
+            }
+            const QString name = QString::fromUtf8(candidate);
+            if (outside && !expanded.contains(name)) {
+                expanded << name;
+            }
+        }
+    }
+    selection = expanded;
+    if (!files.isEmpty() && selection.isEmpty()) {
+        return Result::NothingToSave;
+    }
+
+    // Files tracked inside a folder that has since become a separate project would otherwise keep
+    // being saved (only some of them): they leave the index, so git records the project the way it
+    // records any other (older checkpoints keep their copies). Only for the whole folder (a
+    // selection leaves them out above and keeps their earlier copies), and not for the safety
+    // checkpoint before a restore: it saves all it can, and such a restore is refused anyway.
+    if (files.isEmpty() && kind != Checkpoint::Kind::Safety && !excludedProjects.isEmpty()) {
+        const CmdResult tracked = git({QStringLiteral("ls-files"), QStringLiteral("-z"), QStringLiteral("--cached")});
+        if (!tracked.ok()) {
+            setError(tracked);
+            return Result::Failed;
+        }
+        QByteArray inside;
+        for (const QByteArray &path : tracked.out.split('\0')) {
+            for (const QString &root : std::as_const(excludedProjects)) {
+                if (path.startsWith(root.toUtf8() + '/')) {
+                    inside += path + '\0';
+                    break;
+                }
+            }
+        }
+        if (!inside.isEmpty()) {
+            const CmdResult removed = git({QStringLiteral("update-index"), QStringLiteral("--force-remove"),
+                                           QStringLiteral("-z"), QStringLiteral("--stdin")},
+                                          inside);
+            if (!removed.ok()) {
+                setError(removed);
+                return Result::Failed;
+            }
+        }
+    }
+
     // A safety checkpoint must be complete; a normal one saves what it can and reports the rest
     QStringList addArgs {QStringLiteral("add"), QStringLiteral("-A"),
                          kind == Checkpoint::Kind::Safety ? QStringLiteral("--no-ignore-errors")
                                                           : QStringLiteral("--ignore-errors"),
                          QStringLiteral("--")};
-    addArgs += files.isEmpty() ? QStringList {QStringLiteral(".")} : files;
-    const CmdResult added = git(addArgs);
+    addArgs += selection.isEmpty() ? QStringList {QStringLiteral(".")} : selection;
+    CmdResult added = git(addArgs);
+    // A project with nothing committed yet can't even be referenced; git says so for each one (and
+    // adds everything else). When those exact messages are all it reports, nothing failed to be
+    // read. Anything else (also a failure without a message, or a cancelled password prompt) stays.
+    if (!added.ok() && !added.authCancelled && kind != Checkpoint::Kind::Safety) {
+        QByteArray rest = added.err;
+        bool matched = false;
+        for (const QString &root : std::as_const(excludedProjects)) {
+            const QByteArray message = "error: '" + root.toUtf8() + "/' does not have a commit checked out\n";
+            matched = matched || rest.contains(message);
+            rest.replace(message, "");
+            rest.replace("warning: adding embedded git repository: " + root.toUtf8() + '\n', "");
+        }
+        if (matched) {
+            rest.replace("fatal: adding files failed\n", "");
+            added.err = rest; // what is left: real read failures
+            if (rest.isEmpty()) {
+                added.exitCode = 0;
+            }
+        }
+    }
     if (!added.ok()) {
         setError(added);
         if (added.authCancelled) {
@@ -1020,11 +1525,11 @@ Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, c
     if (!firstCheckpoint) {
         QStringList diffArgs {QStringLiteral("diff"), QStringLiteral("--cached"), QStringLiteral("--quiet"),
                               QStringLiteral("--")};
-        diffArgs += files;
+        diffArgs += selection;
         if (git(diffArgs).ok()) {
             // Same contents: still a checkpoint if permissions or owners changed
             bool changed = false;
-            if (!metadataChanged(files, &changed)) {
+            if (!metadataChanged(selection, &changed)) {
                 return Result::Failed;
             }
             if (!changed) {
@@ -1039,15 +1544,15 @@ Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, c
     if (firstCheckpoint || onlyMetadata) {
         commitArgs << QStringLiteral("--allow-empty");
     }
-    if (!files.isEmpty()) {
-        commitArgs << QStringLiteral("--") << files;
+    if (!selection.isEmpty()) {
+        commitArgs << QStringLiteral("--") << selection;
     }
     const CmdResult committed = git(commitArgs, commitMessage(label, kind).toUtf8());
     if (!committed.ok()) {
         setError(committed);
         return Result::Failed;
     }
-    if (!recordMetadata(files)) {
+    if (!recordMetadata(selection)) {
         // The checkpoint exists but without permissions: the next one records them (a checkpoint
         // without them counts as changed), and a restore can't rely on this one
         if (kind == Checkpoint::Kind::Safety) {
@@ -1064,6 +1569,9 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
     // Locked before anything is checked or created, and held through the whole restore
     const StoreLock lock(this);
     if (!lock.locked) {
+        return false;
+    }
+    if (folderExists() && !checkNestedProjects(target, {})) {
         return false;
     }
     if (!folderExists()) {
@@ -1109,7 +1617,7 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
     if (!restoreCheckout(target.id, safety, {}, true) || !applyMetadata(target, safety, {}, true)) {
         return false;
     }
-    return createCheckpoint(tr("Restored to ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Restore) != Result::Failed;
+    return saveCheckpoint(tr("Restored to ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Restore) != Result::Failed;
 }
 
 // What a restore will overwrite or delete is decided by what is really on disk,
@@ -1197,7 +1705,17 @@ bool Git::stageRestoreCollisions(const Checkpoint &target, const QStringList &fi
         if (!probePaths(probe, &targetTypes)) {
             return false;
         }
+        // A folder the checkpoint has as a separate project (a gitlink) is left as it is by the
+        // restore: nothing in it is in the way
+        bool treeOk = false;
+        const QHash<QByteArray, char> kinds = treeTypes(target.id, files, &treeOk);
+        if (!treeOk) {
+            return false;
+        }
         for (auto it = targetTypes.cbegin(); it != targetTypes.cend(); ++it) {
+            if (it.value() == 'd' && kinds.value(it.key()) == 'g') {
+                continue;
+            }
             if (it.value() == 'd') { // a folder where the checkpoint has a file
                 QList<QByteArray> inside;
                 if (!listInside(it.key(), &inside)) {
@@ -1373,7 +1891,7 @@ bool Git::saveBeforeRestore(const Checkpoint &target, const QStringList &files, 
     QByteArray staged;
     const QString headBefore = headId();
     bool ok = stageRestoreCollisions(target, files, affected, &staged);
-    if (ok && createCheckpoint(label, Checkpoint::Kind::Safety) == Result::Failed) {
+    if (ok && saveCheckpoint(label, Checkpoint::Kind::Safety) == Result::Failed) {
         ok = false;
         // Take back only what this operation staged, and only if it wasn't committed after all
         if (!staged.isEmpty() && headId() == headBefore) {
@@ -1420,6 +1938,9 @@ bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QStri
     }
     const StoreLock lock(this);
     if (!lock.locked) {
+        return false;
+    }
+    if (!checkNestedProjects(target, files)) {
         return false;
     }
     QStringList changed;

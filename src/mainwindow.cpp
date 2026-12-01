@@ -1206,10 +1206,42 @@ void MainWindow::createFirstCheckpoint()
         return;
     }
     refresh();
+    if (!git.lastWarning().isEmpty()) {
+        showCheckpointNotice(NotificationBar::Type::Warning,
+                             tr("<b>“%1” is now protected, except for some folders.</b>")
+                                 .arg(htmlEscape(folderName->text())));
+        return;
+    }
     notification->showMessage(NotificationBar::Type::Success,
                               tr("<b>“%1” is now protected.</b> Create a checkpoint whenever you want to keep the "
                                  "current state, or turn on automatic checkpoints at the bottom of the window.")
                                   .arg(htmlEscape(folderName->text())));
+}
+
+// A checkpoint's result with what it could not include (separate Git projects): the first lines in
+// the notification, all of them behind "Show all"
+void MainWindow::showCheckpointNotice(NotificationBar::Type type, const QString &text)
+{
+    const QString warning = git.lastWarning();
+    if (warning.isEmpty()) {
+        notification->showMessage(type, text);
+        return;
+    }
+    constexpr int shown = 4;
+    const QStringList lines = warning.split('\n');
+    QString details = htmlEscape(lines.mid(0, shown).join('\n')).replace('\n', QStringLiteral("<br>"));
+    if (lines.size() <= shown) {
+        notification->showMessage(type, text + QStringLiteral("<br><small>%1</small>").arg(details));
+        return;
+    }
+    details += QStringLiteral("<br>…");
+    notification->showMessage(type, text + QStringLiteral("<br><small>%1</small>").arg(details), tr("Show all"),
+                              [this, warning] {
+                                  QMessageBox box(QMessageBox::Information, tr("Not in the checkpoint"),
+                                                  warning.section('\n', 0, 0), QMessageBox::Ok, this);
+                                  box.setDetailedText(warning);
+                                  box.exec();
+                              });
 }
 
 void MainWindow::createCheckpoint()
@@ -1263,12 +1295,16 @@ void MainWindow::createCheckpoint()
     timeline->setCurrentRow(0);
     refresh();
     if (result == Git::Result::NothingToSave) {
-        notification->showMessage(NotificationBar::Type::Info, tr("Nothing changed, so no checkpoint was needed."));
+        showCheckpointNotice(git.lastWarning().isEmpty() ? NotificationBar::Type::Info : NotificationBar::Type::Warning,
+                             tr("Nothing changed, so no checkpoint was needed."));
     } else if (!warning.isEmpty()) {
-        notification->showMessage(NotificationBar::Type::Warning,
-                                  tr("The checkpoint was created, but some files could not be read and were left "
-                                     "out:<br><small>%1</small>")
-                                      .arg(htmlEscape(warning.section('\n', 0, 2))));
+        showCheckpointNotice(NotificationBar::Type::Warning,
+                             tr("The checkpoint was created, but some files could not be read and were left "
+                                "out:<br><small>%1</small>")
+                                 .arg(htmlEscape(warning.section('\n', 0, 2))));
+    } else if (!git.lastWarning().isEmpty()) {
+        showCheckpointNotice(NotificationBar::Type::Warning,
+                             tr("Checkpoint “%1” created.").arg(htmlEscape(Git::displayLabel(checkpointList.first()))));
     } else {
         notification->showMessage(NotificationBar::Type::Success,
                                   tr("Checkpoint “%1” created.").arg(htmlEscape(Git::displayLabel(checkpointList.first()))));

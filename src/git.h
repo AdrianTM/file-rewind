@@ -188,6 +188,9 @@ private:
     int lockDepth {0};
     QString lockHolder; // set: running for the helper on behalf of this lock holder
     QString acquisition; // names this object's current holding of the lock
+    QStringList excludedProjects; // separate Git projects in the last checkpoint's scope
+    QStringList uncertainProjects; // folders with a .git that could not be told apart
+    bool projectsChecked {true};  // false: some folders could not be looked into for them
     QCryptographicHash::Algorithm objectHash {QCryptographicHash::Sha1}; // the store's object ids
 
     CmdResult git(const QStringList &args, const QByteArray &input = {});
@@ -203,6 +206,10 @@ private:
         StoreLock &operator=(const StoreLock &) = delete;
     };
     bool ensureRepo();
+    Result saveCheckpoint(const QString &label, Checkpoint::Kind kind, const QStringList &files = {});
+    bool projectRoots(const QStringList &files, QStringList *roots, QStringList *uncertain, bool *complete,
+                      bool walk = true);
+    bool checkNestedProjects(const Checkpoint &target, const QStringList &files);
     enum class MetaStatus { None, Ok, Failed };
     bool scanMetadata(Metadata *out);
     bool statPaths(const QList<QByteArray> &paths, Metadata *out);

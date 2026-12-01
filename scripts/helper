@@ -222,7 +222,7 @@ git_command() {
     identity
     GITCMD=("$GIT" --no-pager -c "safe.directory=*" -c core.quotepath=off -c core.hooksPath=/dev/null
         -c core.editor=false -c sequence.editor=false -c core.pager=cat -c core.fsmonitor=false
-        -c commit.gpgsign=false -c "user.name=$NAME" -c "user.email=$EMAIL"
+        -c commit.gpgsign=false -c advice.addEmbeddedRepo=false -c submodule.recurse=false -c "user.name=$NAME" -c "user.email=$EMAIL"
         --no-optional-locks --literal-pathspecs "--git-dir=$STORE")
     if [[ $KIND == central ]]; then
         GITCMD+=(-c core.excludesFile=/dev/null)
