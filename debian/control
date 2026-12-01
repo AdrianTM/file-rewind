@@ -10,7 +10,7 @@ Package: restore-gui
 Architecture: any
 Depends: xdg-utils | mx-viewer,
          git,
-         polkitd | policykit-1,
+         pkexec | policykit-1,
          ${misc:Depends},
          ${shlibs:Depends}
 Recommends: cron | cron-daemon
