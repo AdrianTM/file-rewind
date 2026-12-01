@@ -41,6 +41,11 @@ project(restore-gui
     LANGUAGES CXX
 )
 
+# The Polkit action, privileged helper and system schedules use fixed system paths.
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+    set(CMAKE_INSTALL_PREFIX "/usr" CACHE PATH "Install prefix" FORCE)
+endif()
+
 # Set C++ standard
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -193,8 +198,21 @@ set_target_properties(restore-gui PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
 )
 
-# Install target (required by Debian build system)
-# Other files are handled by debian/install
-install(TARGETS restore-gui
-    RUNTIME DESTINATION bin
-)
+install(CODE [[
+    if(NOT CMAKE_INSTALL_PREFIX STREQUAL "/usr")
+        message(FATAL_ERROR "Restore GUI needs the system layout. Install with --prefix /usr and use DESTDIR to stage it.")
+    endif()
+]])
+install(TARGETS restore-gui RUNTIME DESTINATION bin)
+install(PROGRAMS scripts/helper DESTINATION lib/restore-gui)
+install(FILES scripts/org.mxlinux.pkexec.restore-gui-helper.policy DESTINATION share/polkit-1/actions)
+install(FILES ${qm_files} DESTINATION share/restore-gui/locale)
+install(FILES docs/help.html docs/license.html debian/changelog DESTINATION share/doc/restore-gui)
+install(FILES restore-gui.desktop DESTINATION share/applications)
+install(FILES restore-gui-thunar-sendto.desktop DESTINATION share/Thunar/sendto)
+install(FILES restore-gui-dolphin-servicemenu.desktop DESTINATION share/kio/servicemenus)
+install(FILES restore-gui.png DESTINATION share/pixmaps)
+install(FILES restore-gui.png DESTINATION share/icons/hicolor/48x48/apps)
+install(FILES restore-gui.svg DESTINATION share/icons/hicolor/scalable/apps)
+install(FILES restore-gui.conf DESTINATION /etc)
+install(FILES restore-gui-reminder.desktop DESTINATION /etc/xdg/autostart)

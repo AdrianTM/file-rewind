@@ -43,10 +43,14 @@ A Qt6-based application for managing Git-based checkpoints and restoring functio
 
 #### Manual CMake Build
 ```bash
-cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release
+cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build build --parallel
 sudo cmake --install build
 ```
+
+The helper, its Polkit action and system schedules use fixed paths under `/usr`.
+To stage the complete installation in an empty directory, run
+`DESTDIR=/path/to/staging cmake --install build` as an ordinary user.
 
 #### Debian Package Build
 ```bash

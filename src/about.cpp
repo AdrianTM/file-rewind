@@ -1,7 +1,7 @@
 #include "about.h"
 
 #include <QApplication>
-#include <QFileInfo>
+#include <QFile>
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
@@ -55,13 +55,17 @@ void displayAboutMsgBox(const QString &title, const QString &message, const QStr
 
         auto *text = new QTextEdit(changelog);
         text->setReadOnly(true);
-        QProcess proc;
-        proc.start(QStringLiteral("zless"),
-                   {QStringLiteral("/usr/share/doc/") + QFileInfo(QCoreApplication::applicationFilePath()).fileName()
-                    + QStringLiteral("/changelog.gz")},
-                   QIODevice::ReadOnly);
-        proc.waitForFinished();
-        text->setText(QString::fromLatin1(proc.readAllStandardOutput()));
+        QFile file(QStringLiteral("/usr/share/doc/restore-gui/changelog"));
+        if (file.open(QIODevice::ReadOnly)) {
+            text->setPlainText(QString::fromUtf8(file.readAll()));
+        } else {
+            // Debian compresses the installed changelog.
+            QProcess proc;
+            proc.start(QStringLiteral("gzip"), {QStringLiteral("-dc"), file.fileName() + QStringLiteral(".gz")},
+                       QIODevice::ReadOnly);
+            proc.waitForFinished();
+            text->setPlainText(QString::fromUtf8(proc.readAllStandardOutput()));
+        }
 
         auto *btnClose = new QPushButton(QObject::tr("&Close"), changelog);
         btnClose->setIcon(QIcon::fromTheme(QStringLiteral("window-close")));
