@@ -137,6 +137,11 @@ int internalMetadata(const QStringList &args)
         qWarning("usage");
         return 3;
     }
+    const QString refusal = Git::folderEligibilityError(args.at(2));
+    if (!refusal.isEmpty()) {
+        qWarning().noquote() << refusal;
+        return 3;
+    }
     Git git(args.at(2));
     if (git.gitDir() != args.at(1) || !git.runsAsRoot() || !git.untrustedReason().isEmpty()) {
         qWarning().noquote() << (git.untrustedReason().isEmpty() ? QStringLiteral("store does not match the folder")

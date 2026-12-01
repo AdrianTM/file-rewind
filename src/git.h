@@ -115,6 +115,7 @@ public:
     explicit Git(const QString &folder);
 
     void setFolder(const QString &folder);
+    [[nodiscard]] static QString folderEligibilityError(const QString &folder);
     [[nodiscard]] QString folder() const { return workTree; }
     [[nodiscard]] QString gitDir() const { return repoDir; }
     [[nodiscard]] Storage storage() const { return storageMode; }

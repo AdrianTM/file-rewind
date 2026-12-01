@@ -206,33 +206,8 @@ MainWindow::MainWindow(const QCommandLineParser &argParser, QWidget *parent)
     }
 
     const QStringList args = argParser.positionalArguments();
-    QString start;
-    QString startFile;
-    if (!args.isEmpty()) {
-        // A file or a sub-folder (e.g. from the file manager): show the protected folder it belongs to
-        const QFileInfo info(args.first());
-        const QString path = info.exists() ? info.canonicalFilePath() : info.absoluteFilePath();
-        const bool isFile = info.exists() && !info.isDir();
-        start = isFile ? QFileInfo(path).path() : path;
-        Git startGit(start);
-        if (!startGit.needsElevation() && !startGit.isProtected()) { // no password prompt before the window shows
-            const QString owner = Git::protectingFolder(start);
-            if (!owner.isEmpty()) {
-                start = owner;
-            }
-        }
-        if (isFile) {
-            startFile = QDir(start).relativeFilePath(path);
-        }
-    } else {
-        start = settings.value(QStringLiteral("lastFolder")).toString();
-    }
-    if (!start.isEmpty() && (QFileInfo(start).isDir() || Git(start).isProtected())) {
-        openFolder(start);
-        if (!startFile.isEmpty() && !checkpointList.isEmpty()) {
-            QTimer::singleShot(0, this, [this, startFile] { showFileHistory(startFile); });
-        }
-    } else {
+    const QString start = args.isEmpty() ? settings.value(QStringLiteral("lastFolder")).toString() : args.first();
+    if (start.isEmpty() || !openFolder(start, args.isEmpty() ? FolderSource::LastUsed : FolderSource::Argument)) {
         header->hide();
         pages->setCurrentIndex(WelcomePage);
         populateRecentList();
@@ -631,10 +606,35 @@ void MainWindow::setupShortcuts()
 // ---------------------------------------------------------------------------
 // Showing state
 
-void MainWindow::openFolder(const QString &path)
+bool MainWindow::openFolder(const QString &path, FolderSource source)
 {
+    QString folder = path;
+    QString file;
+    if (source == FolderSource::Argument) {
+        const QFileInfo info(path);
+        if (info.exists() && !info.isDir()) {
+            file = info.canonicalFilePath();
+            folder = QFileInfo(file).path();
+        }
+    }
+    if (!validFolderChoice(folder)) {
+        return false;
+    }
+    if (source == FolderSource::Argument) {
+        // A file or subfolder opened from the file manager may belong to a protected parent.
+        Git start(folder);
+        if (!start.needsElevation() && start.untrustedReason().isEmpty() && !start.isProtected()) {
+            const QString owner = Git::protectingFolder(folder);
+            if (!owner.isEmpty()) {
+                folder = owner;
+            }
+        }
+    }
+    if (source != FolderSource::Choice && !QFileInfo(folder).isDir() && !Git(folder).isProtected()) {
+        return false;
+    }
     notification->clear();
-    git.setFolder(path);
+    git.setFolder(folder);
     settings.setValue(QStringLiteral("lastFolder"), git.folder());
     addRecentFolder(git.folder());
 
@@ -650,11 +650,28 @@ void MainWindow::openFolder(const QString &path)
     }
     lastRefresh = {};
     refresh();
+    if (!file.isEmpty() && !checkpointList.isEmpty()) {
+        const QString relative = QDir(git.folder()).relativeFilePath(file);
+        QTimer::singleShot(0, this, [this, relative] { showFileHistory(relative); });
+    }
+    return true;
 }
 
 void MainWindow::refresh()
 {
     if (git.folder().isEmpty() || busy) {
+        return;
+    }
+    // A folder already on screen may have been replaced by a link since the last scan.
+    const QString refusal = Git::folderEligibilityError(git.folder());
+    if (!refusal.isEmpty()) {
+        git = Git();
+        checkpointList.clear();
+        header->hide();
+        scheduleBox->hide();
+        pages->setCurrentIndex(WelcomePage);
+        populateRecentList();
+        notification->showMessage(NotificationBar::Type::Warning, htmlEscape(refusal));
         return;
     }
     const QString selectedId = nowSelected() ? QString() : (targetCheckpoint() ? targetCheckpoint()->id : QString());
@@ -1130,17 +1147,9 @@ void MainWindow::populateRecentList()
 
 bool MainWindow::validFolderChoice(const QString &path)
 {
-    const QString clean = QDir::cleanPath(path);
-    static const QStringList systemAreas {QStringLiteral("/proc"), QStringLiteral("/sys"), QStringLiteral("/dev"),
-                                          QStringLiteral("/run"), QStringLiteral("/tmp")};
-    bool special = clean == QLatin1String("/");
-    for (const QString &area : systemAreas) {
-        special = special || clean == area || clean.startsWith(area + '/');
-    }
-    if (special) {
-        QMessageBox::information(this, tr("Choose another folder"),
-                                 tr("Checkpoints can't be made of this folder.\n\nTo be able to go back to an earlier "
-                                    "state of the whole system, use a system snapshot tool such as Timeshift."));
+    const QString refusal = Git::folderEligibilityError(path);
+    if (!refusal.isEmpty()) {
+        QMessageBox::information(this, tr("Choose another folder"), refusal);
         return false;
     }
     return true;
@@ -1151,7 +1160,7 @@ void MainWindow::chooseFolder()
     const QString start = git.folder().isEmpty() ? QDir::homePath() : git.folder();
     const QString selected = QFileDialog::getExistingDirectory(this, tr("Choose a folder to protect"), start,
                                                                QFileDialog::ShowDirsOnly);
-    if (!selected.isEmpty() && validFolderChoice(selected)) {
+    if (!selected.isEmpty()) {
         openFolder(selected);
     }
 }
@@ -1200,6 +1209,9 @@ void MainWindow::showFailure(const QString &what)
 
 bool MainWindow::confirmLargeFolder()
 {
+    if (!validFolderChoice(git.folder())) {
+        return false;
+    }
     QApplication::setOverrideCursor(Qt::BusyCursor);
     const FolderStats stats = scanFolder(git.folder());
     QApplication::restoreOverrideCursor();

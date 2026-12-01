@@ -113,7 +113,8 @@ private:
     void setupShortcuts();
 
     // Showing state
-    void openFolder(const QString &path);
+    enum class FolderSource { Choice, LastUsed, Argument };
+    bool openFolder(const QString &path, FolderSource source = FolderSource::Choice);
     void refresh();
     void populateTimeline(const QString &selectId);
     void showChangesForSelection();

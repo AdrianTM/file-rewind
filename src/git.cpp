@@ -159,6 +159,16 @@ QString existingAncestor(QString path)
     }
     return path;
 }
+
+// Keep a missing suffix (a protected folder may have been moved), resolving any
+// symlinks in its existing parents before deciding which folder the name denotes.
+QString resolvedFolder(const QString &path)
+{
+    const QString absolute = QDir::current().absoluteFilePath(path);
+    const QString ancestor = existingAncestor(absolute);
+    const QString real = QFileInfo(ancestor).canonicalFilePath();
+    return QDir::cleanPath(real.isEmpty() ? absolute : real + '/' + absolute.mid(ancestor.size()));
+}
 } // namespace
 
 Git::Git(const QString &folder)
@@ -433,11 +443,33 @@ QString Git::storeName(const QString &folder)
     return base + '-' + hash + QStringLiteral(".git");
 }
 
+QString Git::folderEligibilityError(const QString &folder)
+{
+    if (folder.isEmpty()) {
+        return tr("Choose a folder to protect.");
+    }
+    const QString path = resolvedFolder(folder);
+    // udisks mounts removable drives under /run/media/<user>/<drive>.
+    static const QRegularExpression removableDrive(QStringLiteral("^/run/media/[^/]+/[^/]+"));
+    if (removableDrive.match(path).hasMatch()) {
+        return {};
+    }
+    static const QStringList excluded {QStringLiteral("/proc"), QStringLiteral("/sys"), QStringLiteral("/dev"),
+                                       QStringLiteral("/run"), QStringLiteral("/tmp")};
+    if (path == QLatin1String("/") || std::any_of(excluded.cbegin(), excluded.cend(), [&](const QString &area) {
+            return path == area || path.startsWith(area + '/');
+        })) {
+        return tr("Checkpoints can't be made of this folder.\n\nTo be able to go back to an earlier "
+                  "state of the whole system, use a system snapshot tool such as Timeshift.");
+    }
+    return {};
+}
+
 void Git::setFolder(const QString &folder)
 {
     error.clear();
     QFileInfo info(folder);
-    workTree = info.exists() ? info.canonicalFilePath() : QDir::cleanPath(info.absoluteFilePath());
+    workTree = folder.isEmpty() ? QString() : resolvedFolder(folder);
     // As root, the folder must be named by its real path: a symlink (for example a folder that was
     // replaced by one) could point anywhere
     suppliedPath = QDir::cleanPath(info.absoluteFilePath());
@@ -842,8 +874,8 @@ QStringList Git::filesEverSaved()
 QString Git::protectingFolder(const QString &path)
 {
     // The nearest folder (the path itself or one above it) that has checkpoints
-    QString candidate = QFileInfo(path).absoluteFilePath();
-    while (!candidate.isEmpty()) {
+    QString candidate = resolvedFolder(path);
+    while (folderEligibilityError(candidate).isEmpty()) {
         Git git(candidate);
         if (!git.needsElevation() && git.isProtected()) {
             return git.folder();
@@ -899,6 +931,10 @@ Git::DeletionCheck Git::checkDeletion(const QByteArray &path, QSet<QString> *ski
 
 ChangeScan Git::changesSince(const QString &id)
 {
+    const QString ineligible = folderEligibilityError(workTree);
+    if (!ineligible.isEmpty()) {
+        return {{}, ineligible, {}};
+    }
     auto failure = [this]() -> ChangeScan {
         return {{}, error.isEmpty() ? tr("The changes could not be checked.") : error, {}};
     };
@@ -1611,8 +1647,11 @@ Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, c
 
 Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, const QStringList &files)
 {
-    error.clear();
+    error = folderEligibilityError(workTree);
     incompleteSave = false;
+    if (!error.isEmpty()) {
+        return Result::Failed;
+    }
     if (!folderExists()) {
         error = tr("The folder %1 does not exist.").arg(workTree);
         return Result::Failed;
@@ -1866,7 +1905,10 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
 
 bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
 {
-    error.clear();
+    error = folderEligibilityError(workTree);
+    if (!error.isEmpty()) {
+        return false;
+    }
     // Locked before anything is checked or created, and held through the whole restore
     const StoreLock lock(this);
     if (!lock.locked) {
@@ -2244,7 +2286,10 @@ bool Git::saveBeforeRestore(const Checkpoint &target, const QStringList &files, 
 
 bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QString *safetyId, QStringList *affected)
 {
-    error.clear();
+    error = folderEligibilityError(workTree);
+    if (!error.isEmpty()) {
+        return false;
+    }
     if (files.isEmpty()) {
         return true;
     }
@@ -3599,6 +3644,10 @@ Git::Result Git::autoCheckpoint(const QString &folder, const QString &store, QSt
 {
     if (incomplete) {
         *incomplete = false;
+    }
+    *message = folderEligibilityError(folder);
+    if (!message->isEmpty()) {
+        return Result::Failed;
     }
     Git git(folder);
     if (!store.isEmpty() && git.gitDir() != store) {

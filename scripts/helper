@@ -150,6 +150,12 @@ select_repository() {
     STORE=$1
     FOLDER=$2
     valid_folder "$FOLDER" || die "invalid folder"
+    # These are the same areas excluded by Git::folderEligibilityError. Helper
+    # paths must already be absolute and normalised, and trusted_path rejects links.
+    case "$FOLDER/" in
+    /run/media/?*/?*/) ;; # /run/media/<user>/<drive> and its contents
+    /proc/*|/sys/*|/dev/*|/run/*|/tmp/*) die "checkpoints cannot be made of this folder" ;;
+    esac
     if [[ $STORE == "$FOLDER/.git" ]]; then
         KIND=infolder
     elif [[ $STORE =~ ^${SYSTEM_STORE//./\\.}/[A-Za-z0-9._-]+\.git$ ]]; then

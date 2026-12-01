@@ -111,7 +111,15 @@ void ignore(const Git &git, const QByteArray &pattern)
 class TestGit : public QObject
 {
     Q_OBJECT
-    QTemporaryDir roots;
+    // Work trees must be in an eligible location; /tmp itself is excluded by the application.
+    static QString temporaryRoot()
+    {
+        const QString path = QDir::tempPath();
+        return QDir(Git::folderEligibilityError(path).isEmpty() ? path : QStringLiteral("/var/tmp"))
+            .filePath(QStringLiteral("restore-gui-test-XXXXXX"));
+    }
+    QTemporaryDir roots {temporaryRoot()};
+    EnvOverride tempLocation {"TMPDIR", QFile::encodeName(roots.path())};
 
 private slots:
     void initTestCase()
@@ -120,6 +128,104 @@ private slots:
         QVERIFY(roots.isValid());
         ::umask(022); // new files would be 0644: metadata must put the real modes back
         Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
+    }
+
+    void folderEligibilityUsesCanonicalPath()
+    {
+        QVERIFY(!Git::folderEligibilityError({}).isEmpty());
+        QVERIFY(!Git::folderEligibilityError("/").isEmpty());
+        for (const QString &area : QStringList {"/proc", "/sys", "/dev", "/run", "/tmp"}) {
+            QVERIFY2(!Git::folderEligibilityError(area).isEmpty(), qPrintable(area));
+            QVERIFY(!Git::folderEligibilityError(area + "/restore-gui-missing/child").isEmpty());
+            QVERIFY(Git::folderEligibilityError(area + "-other").isEmpty());
+        }
+        QTemporaryDir allowed;
+        QTemporaryDir excluded("/tmp/restore-gui-excluded-XXXXXX");
+        QVERIFY(allowed.isValid() && excluded.isValid());
+        const QString link = allowed.filePath("link");
+        QVERIFY(QFile::link(excluded.path(), link));
+        QVERIFY(!Git::folderEligibilityError(link).isEmpty());
+        QVERIFY(!Git::folderEligibilityError(link + "/../").isEmpty()); // parent of the link target
+        QVERIFY(!Git::folderEligibilityError(link + "/missing/child").isEmpty());
+        QVERIFY(!Git::folderEligibilityError(QDir::current().relativeFilePath(link)).isEmpty());
+        QVERIFY(Git::folderEligibilityError(allowed.filePath("missing/child")).isEmpty());
+        const QString reverse = excluded.filePath("allowed");
+        QVERIFY(QFile::link(allowed.path(), reverse));
+        QVERIFY(Git::folderEligibilityError(reverse).isEmpty());
+        QCOMPARE(Git(reverse + "/missing").folder(), allowed.filePath("missing"));
+    }
+
+    void removableDriveEligibility_data()
+    {
+        QTest::addColumn<QString>("folder");
+        QTest::addColumn<bool>("eligible");
+        QTest::newRow("run") << QString("/run") << false;
+        QTest::newRow("media") << QString("/run/media") << false;
+        QTest::newRow("mount parent") << QString("/run/media/someone") << false;
+        QTest::newRow("runtime files") << QString("/run/user/1000/x") << false;
+        QTest::newRow("similar name") << QString("/run/media-other/someone/USB") << false;
+        QTest::newRow("drive root") << QString("/run/media/someone/USB") << true;
+        QTest::newRow("folder on drive") << QString("/run/media/someone/USB/docs") << true;
+    }
+    void removableDriveEligibility()
+    {
+        QFETCH(QString, folder);
+        QFETCH(bool, eligible);
+        QCOMPARE(Git::folderEligibilityError(folder).isEmpty(), eligible);
+        QTemporaryDir root;
+        if (useHelper(root)) {
+            // An invalid store stops the helper immediately after its folder check, before any I/O there.
+            const auto result = Cmd::runHelper({"init", "invalid-store", folder});
+            QCOMPARE(result.exitCode, 3);
+            QVERIFY2(result.err.contains(eligible ? "invalid store" : "checkpoints cannot be made of this folder"),
+                     result.err.constData());
+        }
+    }
+
+    void excludedFoldersAreRefusedBeforeCheckpoint()
+    {
+        QTemporaryDir data;
+        QTemporaryDir excluded("/tmp/restore-gui-excluded-XXXXXX");
+        QVERIFY(data.isValid() && excluded.isValid());
+        const QString alias = data.filePath("alias");
+        QVERIFY(QFile::link(excluded.path(), alias));
+        writeFile(excluded.filePath("notes"), "unsaved");
+        for (const QString &path : {excluded.path(), alias}) {
+            Git git(path);
+            const QString refusal = Git::folderEligibilityError(path);
+            QVERIFY(!refusal.isEmpty());
+            QCOMPARE(git.createCheckpoint("manual"), Git::Result::Failed);
+            QCOMPARE(git.lastError(), refusal);
+            QCOMPARE(git.changesSince("HEAD").error, refusal);
+            QVERIFY(Git::protectingFolder(path).isEmpty());
+            QVERIFY(!QFileInfo::exists(git.gitDir()));
+            QProcess process;
+            auto env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", data.path());
+            env.insert("XDG_DATA_HOME", data.filePath("store"));
+            process.setProcessEnvironment(env);
+            process.start(RESTORE_GUI_BINARY, {"--auto-checkpoint", path});
+            QVERIFY(process.waitForFinished());
+            QCOMPARE(process.exitCode(), 1);
+            QVERIFY(process.readAllStandardError().contains(refusal.toUtf8()));
+            QVERIFY(!QFileInfo::exists(data.filePath("store")));
+            QVERIFY(!QFileInfo::exists(excluded.filePath(".git")));
+        }
+    }
+
+    void helperRejectsExcludedFolder()
+    {
+        QTemporaryDir root;
+        QTemporaryDir excluded("/tmp/restore-gui-excluded-XXXXXX");
+        QVERIFY(excluded.isValid());
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        Git git(excluded.path());
+        const auto result = Cmd::runHelper({"init", git.gitDir(), git.folder()});
+        QCOMPARE(result.exitCode, 3);
+        QVERIFY(result.err.contains("checkpoints cannot be made of this folder"));
+        QVERIFY(!QFileInfo::exists(git.gitDir()));
     }
 
     void exportVersionReplacesDestinationAtomically_data()
@@ -589,6 +695,7 @@ private slots:
         const QByteArray base = QFile::encodeName(dir.path());
         const QByteArray invalid = base + "/x\xff";
         const QByteArray replacement = base + "/x\xef\xbf\xbd";
+        const auto cleanupName = qScopeGuard([&] { ::unlink(invalid.constData()); }); // QTemporaryDir uses QString
         writeRawName(invalid, "old ff");
         writeRawName(replacement, "old fffd");
         Git git(dir.path());

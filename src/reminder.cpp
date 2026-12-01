@@ -98,6 +98,9 @@ QList<Reminder::StaleFolder> Reminder::findStaleFolders()
     QList<StaleFolder> result;
     const QDateTime now = QDateTime::currentDateTime();
     for (const QString &folder : std::as_const(candidates)) {
+        if (!Git::folderEligibilityError(folder).isEmpty()) {
+            continue;
+        }
         Git git(folder);
         if (git.needsElevation() || !git.folderExists() || !git.isProtected()) {
             continue;
