@@ -25,10 +25,10 @@
 #include <QObject>
 #include <QStringList>
 
-// Started at login (restore-gui --remind, from /etc/xdg/autostart). If a
-// protected folder has changes that have not been saved in a checkpoint for
-// a while, shows a desktop notification offering to save a checkpoint now
-// or to open the program. Shows at most one reminder a day.
+class QDateTime;
+
+// At login, offer to save changed folders whose latest checkpoint is at least
+// a week old. Shows at most one reminder a day.
 class Reminder : public QObject
 {
     Q_OBJECT
@@ -46,6 +46,7 @@ private slots:
     void notificationClosed(uint id, uint reason);
 
 private:
+    friend class TestGit;
     struct StaleFolder {
         QString path;
         int changes {0};
@@ -58,7 +59,7 @@ private:
     void quitWhenIdle();
 
     void check();
-    [[nodiscard]] static QList<StaleFolder> findStaleFolders();
+    [[nodiscard]] static QList<StaleFolder> findStaleFolders(const QDateTime &now);
     uint notify(const QString &summary, const QString &body, const QStringList &actions);
     void saveCheckpoints();
 };

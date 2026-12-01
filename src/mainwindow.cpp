@@ -299,8 +299,8 @@ QWidget *MainWindow::buildHeader()
     QAction *remind = moreMenu->addAction(tr("Remind me about unsaved changes"));
     remind->setCheckable(true);
     remind->setChecked(Reminder::enabled());
-    remind->setToolTip(tr("When you log in, show a notification if a folder has changes that were not saved in a "
-                          "checkpoint for a week"));
+    remind->setToolTip(tr("At login, remind me if a folder has unsaved changes and its last checkpoint is at least "
+                          "a week old"));
     connect(remind, &QAction::toggled, this, [](bool on) { Reminder::setEnabled(on); });
     moreMenu->setToolTipsVisible(true);
     moreMenu->addSeparator();

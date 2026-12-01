@@ -86,7 +86,7 @@ int Reminder::run(int delaySeconds)
     return QCoreApplication::exec();
 }
 
-QList<Reminder::StaleFolder> Reminder::findStaleFolders()
+QList<Reminder::StaleFolder> Reminder::findStaleFolders(const QDateTime &now)
 {
     QStringList candidates = Git::protectedFolders();
     for (const QString &folder : QSettings().value(QStringLiteral("recentFolders")).toStringList()) {
@@ -96,7 +96,6 @@ QList<Reminder::StaleFolder> Reminder::findStaleFolders()
     }
 
     QList<StaleFolder> result;
-    const QDateTime now = QDateTime::currentDateTime();
     for (const QString &folder : std::as_const(candidates)) {
         if (!Git::folderEligibilityError(folder).isEmpty()) {
             continue;
@@ -109,7 +108,8 @@ QList<Reminder::StaleFolder> Reminder::findStaleFolders()
         if (checkpoints.isEmpty()) {
             continue;
         }
-        const qint64 days = checkpoints.first().when.daysTo(now);
+        constexpr int secondsPerDay = 24 * 60 * 60;
+        const qint64 days = checkpoints.first().when.secsTo(now) / secondsPerDay;
         if (days < staleDays) {
             continue;
         }
@@ -131,7 +131,7 @@ QList<Reminder::StaleFolder> Reminder::findStaleFolders()
 
 void Reminder::check()
 {
-    stale = findStaleFolders();
+    stale = findStaleFolders(QDateTime::currentDateTime());
     if (stale.isEmpty()) {
         QCoreApplication::quit();
         return;
@@ -150,8 +150,8 @@ void Reminder::check()
             names << folderName(folder.path);
         }
         summary = tr("%n folder(s) have unsaved changes", nullptr, int(stale.size()));
-        body = tr("%1: their last checkpoints are more than %n day(s) old.", nullptr, staleDays)
-                   .arg(names.join(QStringLiteral(", ")));
+        body = names.join(QStringLiteral(", ")) + '\n'
+               + tr("Each folder’s last checkpoint is at least %n day(s) old.", nullptr, staleDays);
     }
     notificationId = notify(summary, body,
                             {QStringLiteral("save"), tr("Save checkpoint now"), QStringLiteral("default"),

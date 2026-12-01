@@ -224,8 +224,8 @@ int main(int argc, char *argv[])
                                          QStringLiteral("store"));
     const QCommandLineOption remindOption(
         QStringLiteral("remind"),
-        QObject::tr("Show a reminder if protected folders have changes that were not saved for a while "
-                    "(started at login)"));
+        QObject::tr("At login, show a reminder if a protected folder has unsaved changes and its last checkpoint "
+                    "is at least a week old"));
     QCommandLineParser parser;
     setupParser(parser, autoOption, remindOption);
     parser.addOption(storeOption);

@@ -194,11 +194,11 @@
         </translation>
     </message>
     <message numerus="yes">
-        <location filename="../src/reminder.cpp" line="138"/>
-        <source>%1: their last checkpoints are more than %n day(s) old.</source>
+        <location filename="../src/reminder.cpp" line="154"/>
+        <source>Each folder’s last checkpoint is at least %n day(s) old.</source>
         <translation>
-            <numerusform>%1: their last checkpoints are more than %n day old.</numerusform>
-            <numerusform>%1: their last checkpoints are more than %n days old.</numerusform>
+            <numerusform>Each folder’s last checkpoint is at least %n day old.</numerusform>
+            <numerusform>Each folder’s last checkpoint is at least %n days old.</numerusform>
         </translation>
     </message>
 </context>

@@ -11,8 +11,9 @@ A Qt6-based application for managing Git-based checkpoints and restoring functio
 - **Timeline of changes**: see what changed since any checkpoint, in plain words ("Changed", "New since then", "Deleted since then")
 - **Compare and peek**: view the changed lines of a text file, or open the old version of any file without restoring it
 - **Find a file**: search everything ever saved, including deleted files, and see every version of one file
-- **Reminders**: at login, a notification offers to save a checkpoint when a protected folder has had unsaved
-  changes for a week (`restore-gui --remind`, started from `/etc/xdg/autostart`; can be turned off in the ⋮ menu)
+- **Reminders**: at login, a notification offers to save a protected folder if it has unsaved changes
+  and its last checkpoint is at least a week old (`restore-gui --remind`, started from `/etc/xdg/autostart`;
+  can be turned off in the ⋮ menu)
 - **File manager integration**: "Earlier versions (Restore GUI)" in Thunar's Send To menu and Dolphin's context menu;
   `restore-gui <file>` opens the versions of that file
 - **Restore that can always be undone**: restore single files or the whole folder; the current state is saved first and an Undo button is offered

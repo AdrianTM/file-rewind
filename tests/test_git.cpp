@@ -24,6 +24,7 @@
 #include "git.h"
 #include "mainwindow.h"
 #include "cmd.h"
+#include "reminder.h"
 #include "schedule.h"
 
 namespace
@@ -287,6 +288,41 @@ private slots:
         if (!desktop) {
             QCOMPARE(readFile(catalogDir + "restore-gui_en.ts"), "original English updated");
         }
+    }
+
+    void reminderUsesLatestCheckpointAge()
+    {
+        QTemporaryDir folder, stores;
+        QVERIFY(folder.isValid() && stores.isValid());
+        Git::setStoreRootsForTesting(stores.filePath("user"), stores.filePath("system"));
+        Git git(folder.path());
+        const QString file = folder.filePath("notes");
+        writeFile(file, "saved");
+        const QByteArray firstDate("2026-03-01T12:00:00Z");
+        const QDateTime first = QDateTime::fromString(QString::fromLatin1(firstDate), Qt::ISODate);
+        {
+            const EnvOverride date("GIT_AUTHOR_DATE", firstDate);
+            QCOMPARE(git.createCheckpoint("first"), Git::Result::Created);
+        }
+
+        constexpr int day = 24 * 60 * 60;
+        const QDateTime login = first.addSecs(30 * day);
+        QVERIFY(Reminder::findStaleFolders(login).isEmpty()); // An old, clean folder.
+        writeFile(file, "just edited");
+        QVERIFY(Reminder::findStaleFolders(first.addSecs(7 * day - 1)).isEmpty());
+        const auto boundary = Reminder::findStaleFolders(first.addSecs(7 * day));
+        QCOMPARE(boundary.size(), 1);
+        QCOMPARE(boundary.first().path, folder.path());
+        QCOMPARE(boundary.first().days, 7);
+        const auto afterEdit = Reminder::findStaleFolders(login);
+        QCOMPARE(afterEdit.size(), 1);
+        QCOMPARE(afterEdit.first().changes, 1);
+        QCOMPARE(afterEdit.first().days, 30);
+
+        const EnvOverride date("GIT_AUTHOR_DATE", login.toString(Qt::ISODate).toLatin1());
+        QCOMPARE(git.createCheckpoint("second"), Git::Result::Created);
+        writeFile(file, "changed again");
+        QVERIFY(Reminder::findStaleFolders(login).isEmpty());
     }
 
     void checkedFilesBelongToTheirFolder()
