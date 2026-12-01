@@ -1601,9 +1601,26 @@ QString MainWindow::extractVersion(const Checkpoint &checkpoint, const QString &
                              tr("The temporary copy could not be saved.") + '\n' + tempDir.errorString());
         return {};
     }
-    const QString dir = tempDir.path() + '/' + checkpoint.id.left(10);
-    QDir().mkpath(dir);
-    const QString path = dir + '/' + QFileInfo(file).fileName();
+    // Mirror the checkpoint tree inside the window's private preview directory.
+    QStringList parts = file.split('/');
+    parts.prepend(checkpoint.id);
+    if (parts.contains(QString()) || parts.contains(QStringLiteral(".")) || parts.contains(QStringLiteral(".."))
+        || checkpoint.id.contains('/')) {
+        QMessageBox::warning(this, tr("Something went wrong"), tr("The checkpoint version has an invalid path."));
+        return {};
+    }
+    const QString name = parts.takeLast();
+    QString dir = tempDir.path();
+    for (const QString &part : std::as_const(parts)) {
+        dir += '/' + part;
+        const QFileInfo info(dir);
+        if (info.isSymLink() || (!info.isDir() && !QDir().mkdir(dir))) {
+            QMessageBox::warning(this, tr("Something went wrong"),
+                                 tr("The folder for the temporary copy could not be created: %1").arg(dir));
+            return {};
+        }
+    }
+    const QString path = dir + '/' + name;
     if (!git.exportReadOnlyPreview(checkpoint.id, file, path)) {
         showFailure(tr("The temporary copy of this checkpoint version could not be saved."));
         return {};

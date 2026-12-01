@@ -2,11 +2,14 @@
 #include <QFile>
 #include <QCommandLineParser>
 #include <QCryptographicHash>
+#include <QDesktopServices>
 #include <QLockFile>
+#include <QMessageBox>
 #include <QProcess>
 #include <QScopeGuard>
 #include <QPushButton>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QtTest>
 
@@ -104,6 +107,38 @@ private:
     QByteArray previous;
 };
 
+// Keep window tests away from the user's settings, data and scheduled jobs.
+class WindowEnvironment
+{
+    QTemporaryDir home;
+    EnvOverride testHome {"HOME", QFile::encodeName(home.path())};
+    EnvOverride testData {"XDG_DATA_HOME", QFile::encodeName(home.filePath("data"))};
+    EnvOverride testPath {"PATH", QFile::encodeName(home.path()) + ':' + qgetenv("PATH")};
+
+public:
+    bool init()
+    {
+        QFile cron(home.filePath("crontab"));
+        const QByteArray stub("#!/bin/sh\nexit 0\n");
+        if (!home.isValid() || !cron.open(QIODevice::WriteOnly) || cron.write(stub) != stub.size()
+            || !cron.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) {
+            return false;
+        }
+        Schedule::setSystemCronFileForTesting(home.filePath("system-crontab"));
+        return true;
+    }
+    ~WindowEnvironment() { Schedule::setSystemCronFileForTesting({}); }
+};
+
+class PreviewViewer : public QObject
+{
+    Q_OBJECT
+public:
+    QStringList paths;
+public slots:
+    void open(const QUrl &url) { paths << url.toLocalFile(); }
+};
+
 // Adds an ignore rule to a folder's checkpoint store (central or in-folder)
 void ignore(const Git &git, const QByteArray &pattern)
 {
@@ -151,14 +186,9 @@ private slots:
 
     void checkedFilesBelongToTheirFolder()
     {
-        QTemporaryDir first, second, unprotected, home;
-        const EnvOverride testHome("HOME", QFile::encodeName(home.path()));
-        const EnvOverride testData("XDG_DATA_HOME", QFile::encodeName(home.filePath("data")));
-        const EnvOverride testPath("PATH", QFile::encodeName(home.path()) + ':' + qgetenv("PATH"));
-        writeFile(home.filePath("crontab"), "#!/bin/sh\nexit 0\n");
-        setMode(home.filePath("crontab"), 0700);
-        Schedule::setSystemCronFileForTesting(home.filePath("system-crontab"));
-        const auto resetCron = qScopeGuard([] { Schedule::setSystemCronFileForTesting({}); });
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QTemporaryDir first, second, unprotected;
         for (const QString &folder : {first.path(), second.path()}) {
             writeFile(folder + "/notes", "saved");
             QCOMPARE(Git(folder).createCheckpoint("one"), Git::Result::Created);
@@ -186,6 +216,50 @@ private slots:
         QVERIFY(window.openFolder(second.path()));
         QVERIFY(window.checkedFiles().isEmpty());
         QVERIFY(!window.pushRestoreFiles->isEnabled());
+    }
+
+    void previewsKeepTheirRelativePaths()
+    {
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("draft"));
+        QVERIFY(QDir(dir.path()).mkdir("final"));
+        writeFile(dir.filePath("draft/report.txt"), "draft");
+        writeFile(dir.filePath("final/report.txt"), "final");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", dir.path()});
+        MainWindow window(parser);
+        PreviewViewer viewer;
+        QDesktopServices::setUrlHandler("file", &viewer, "open");
+        const auto resetViewer = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
+        window.openVersion(one, "draft/report.txt");
+        window.openVersion(one, "final/report.txt");
+        QCOMPARE(viewer.paths.size(), 2);
+        QVERIFY(viewer.paths.first().endsWith("/draft/report.txt"));
+        QVERIFY(viewer.paths.last().endsWith("/final/report.txt"));
+        QCOMPARE(readFile(viewer.paths.first()), QByteArray("draft"));
+        QCOMPARE(readFile(viewer.paths.last()), QByteArray("final"));
+
+        // A failed extraction must not launch a viewer or disturb either earlier preview.
+        QTimer closeWarning;
+        int warnings = 0;
+        connect(&closeWarning, &QTimer::timeout, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                ++warnings;
+                box->accept();
+            }
+        });
+        closeWarning.start(10);
+        window.openVersion(one, "final/missing.txt");
+        window.openVersion(one, "draft/report.txt/blocked"); // parent is already a regular file
+        QCOMPARE(warnings, 2);
+        QCOMPARE(viewer.paths.size(), 2);
+        QCOMPARE(readFile(viewer.paths.first()), QByteArray("draft"));
+        QCOMPARE(readFile(viewer.paths.last()), QByteArray("final"));
     }
 
     void folderEligibilityUsesCanonicalPath()
