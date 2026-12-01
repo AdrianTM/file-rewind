@@ -946,9 +946,8 @@ QStringList Git::filesEverSaved()
                                   QStringLiteral("--format=")});
     QSet<QString> unique;
     for (const QByteArray &path : result.out.split('\0')) {
-        const QByteArray trimmed = path.trimmed();
-        if (!trimmed.isEmpty()) {
-            unique.insert(QString::fromUtf8(trimmed));
+        if (!path.isEmpty()) {
+            unique.insert(QString::fromUtf8(path));
         }
     }
     QStringList files(unique.cbegin(), unique.cend());

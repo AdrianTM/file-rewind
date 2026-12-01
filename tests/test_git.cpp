@@ -262,6 +262,50 @@ private slots:
         QCOMPARE(readFile(viewer.paths.last()), QByteArray("final"));
     }
 
+    void historicalFilenamesKeepWhitespace_data()
+    {
+        QTest::addColumn<bool>("system");
+        QTest::newRow("personal") << false;
+        QTest::newRow("system folder") << true;
+    }
+
+    void historicalFilenamesKeepWhitespace()
+    {
+        QFETCH(bool, system);
+        QTemporaryDir dir, helperRoot;
+        if (system && !useHelper(helperRoot)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        const QString plain = QStringLiteral("report");
+        const QString padded = QStringLiteral(" report ");
+        const QStringList names {plain, padded, QStringLiteral("\treport\n"), QStringLiteral(" \t ")};
+        for (const QString &name : names) {
+            writeFile(dir.filePath(name), "saved:" + name.toUtf8());
+        }
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QFile::remove(dir.filePath(padded)));
+        writeFile(dir.filePath(plain), "edited");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+
+        const QStringList listed = git.filesEverSaved();
+        QCOMPARE(listed.size(), names.size());
+        for (const QString &name : names) {
+            QVERIFY2(listed.contains(name), qPrintable(name));
+            const auto versions = git.fileHistory(name);
+            QCOMPARE(versions.size(), name == plain || name == padded ? 2 : 1);
+            QCOMPARE(versions.last().checkpoint.id, one.id);
+            QCOMPARE(versions.last().change, FileChange::Kind::Added);
+            if (versions.size() == 2) {
+                QCOMPARE(versions.first().change, name == padded ? FileChange::Kind::Deleted : FileChange::Kind::Modified);
+            }
+            bool read = false;
+            QCOMPARE(git.fileContent(versions.last().checkpoint.id, name, &read), "saved:" + name.toUtf8());
+            QVERIFY(read);
+        }
+    }
+
     void folderEligibilityUsesCanonicalPath()
     {
         QVERIFY(!Git::folderEligibilityError({}).isEmpty());
