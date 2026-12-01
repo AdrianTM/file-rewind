@@ -1417,8 +1417,9 @@ bool MainWindow::confirmRestoreFiles(const Checkpoint &target, const QList<FileC
 void MainWindow::runRestoreFiles(const Checkpoint &target, const QStringList &files)
 {
     QString safetyId;
+    QStringList changed; // can be more than the files (a file that stood where a folder is needed)
     setBusy(true);
-    const bool ok = git.restoreFiles(target, files, &safetyId);
+    const bool ok = git.restoreFiles(target, files, &safetyId, &changed);
     setBusy(false);
     shownKey.clear();
     refresh();
@@ -1429,11 +1430,11 @@ void MainWindow::runRestoreFiles(const Checkpoint &target, const QStringList &fi
     notification->showMessage(
         NotificationBar::Type::Success,
         tr("<b>Restored %n file(s)</b> from “%1”.", nullptr, int(files.size())).arg(htmlEscape(Git::displayLabel(target))),
-        tr("Undo"), [this, safetyId, files] {
+        tr("Undo"), [this, safetyId, changed] {
             for (const Checkpoint &checkpoint : std::as_const(checkpointList)) {
                 if (checkpoint.id == safetyId) {
                     setBusy(true);
-                    const bool undone = git.restoreFiles(checkpoint, files);
+                    const bool undone = git.restoreFiles(checkpoint, changed);
                     setBusy(false);
                     refresh();
                     if (!undone) {

@@ -26,7 +26,10 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QLocale>
+#include <QLockFile>
+#include <QMap>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
@@ -34,6 +37,8 @@
 
 #include <algorithm>
 #include <pwd.h>
+#include <cerrno>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace
@@ -141,14 +146,41 @@ Git::Git(const QString &folder)
     setFolder(folder);
 }
 
+namespace
+{
+QString testUserStoreRoot;
+QString testSystemStoreRoot;
+
+// Creates a folder only its owner can enter, and tightens it if it already exists
+bool makePrivateDir(const QString &path)
+{
+    if (!QDir().mkpath(QFileInfo(path).path())) {
+        return false;
+    }
+    if (::mkdir(QFile::encodeName(path).constData(), 0700) != 0 && errno != EEXIST) {
+        return false;
+    }
+    return QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+}
+} // namespace
+
+void Git::setStoreRootsForTesting(const QString &user, const QString &system)
+{
+    testUserStoreRoot = user;
+    testSystemStoreRoot = system;
+}
+
 QString Git::userStoreRoot()
 {
+    if (!testUserStoreRoot.isEmpty()) {
+        return testUserStoreRoot;
+    }
     return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/restore-gui");
 }
 
 QString Git::systemStoreRoot()
 {
-    return QStringLiteral("/var/lib/restore-gui");
+    return testSystemStoreRoot.isEmpty() ? QStringLiteral("/var/lib/restore-gui") : testSystemStoreRoot;
 }
 
 QString Git::storeName(const QString &folder)
@@ -235,6 +267,48 @@ void Git::setError(const CmdResult &result)
     }
 }
 
+bool Git::lockStore()
+{
+    if (elevate) {
+        return true; // the store is root's; the user can't create a lock file there
+    }
+    if (lockDepth > 0) { // already held by this object: nested operation
+        ++lockDepth;
+        return true;
+    }
+    // Kept outside the store so it also covers deleting the store
+    const QString root = Cmd::isRoot() ? systemStoreRoot() : userStoreRoot();
+    const QString lockDir = root + QStringLiteral("/locks");
+    if (Cmd::isRoot() && !makePrivateDir(root)) { // the system store holds copies of private files
+        error = tr("Could not create the folder %1").arg(root);
+        return false;
+    }
+    if (!QDir().mkpath(lockDir)) {
+        error = tr("Could not create the folder %1").arg(lockDir);
+        return false;
+    }
+    storeLock = std::make_shared<QLockFile>(lockDir + '/' + storeName(workTree) + QStringLiteral(".lock"));
+    storeLock->setStaleLockTime(0); // only a lock whose process has gone is stale
+    if (!storeLock->tryLock(20000)) {
+        storeLock.reset();
+        error = tr("Another Restore GUI window or an automatic checkpoint is busy with this folder. "
+                   "Please try again in a moment.");
+        return false;
+    }
+    lockDepth = 1; // only once the lock is really held
+    return true;
+}
+
+void Git::unlockStore()
+{
+    if (elevate || lockDepth == 0) {
+        return;
+    }
+    if (--lockDepth == 0) {
+        storeLock.reset(); // unlocks
+    }
+}
+
 bool Git::repoExists()
 {
     if (elevate) {
@@ -265,21 +339,25 @@ bool Git::ensureRepo()
         return false;
     }
 
+    // Only the central store root is created and made private. For an in-folder repository the
+    // parent of .git is the user's own folder, whose permissions must never be changed.
     const QString storeRoot = QFileInfo(repoDir).path();
-    if (elevate) {
-        const CmdResult result = Cmd::run(QStringLiteral("/bin/mkdir"),
-                                          {QStringLiteral("-p"), QStringLiteral("-m"), QStringLiteral("0700"),
-                                           QStringLiteral("--"), storeRoot},
+    if (storageMode == Storage::InFolder) {
+        // nothing to create: "git init" makes .git inside the existing folder
+    } else if (elevate) {
+        // mkdir -m only applies to a new folder, so also tighten an existing one
+        const CmdResult result = Cmd::run(QStringLiteral("/bin/sh"),
+                                          {QStringLiteral("-c"),
+                                           QStringLiteral("mkdir -p -m 0700 -- \"$1\" && chmod 0700 -- \"$1\""),
+                                           QStringLiteral("sh"), storeRoot},
                                           true);
         if (!result.ok()) {
             setError(result);
             return false;
         }
-    } else if (!QDir().mkpath(storeRoot)) {
+    } else if (storeRoot == systemStoreRoot() ? !makePrivateDir(storeRoot) : !QDir().mkpath(storeRoot)) {
         error = tr("Could not create the folder %1").arg(storeRoot);
         return false;
-    } else if (storeRoot == systemStoreRoot()) {
-        QFile::setPermissions(storeRoot, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     }
 
     CmdResult result = git({QStringLiteral("init"), QStringLiteral("-q")});
@@ -545,6 +623,10 @@ Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, c
     if (!ensureRepo()) {
         return Result::Failed;
     }
+    const StoreLock lock(this);
+    if (!lock.locked) {
+        return Result::Failed;
+    }
     const bool firstCheckpoint = headId().isEmpty();
 
     // A safety checkpoint must be complete; a normal one saves what it can and reports the rest
@@ -560,11 +642,7 @@ Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, c
             return Result::Failed;
         }
         if (kind == Checkpoint::Kind::Safety) {
-            // A restore must never run unless everything it may overwrite is saved first. The strict
-            // "git add" wrote nothing, so the index (which may hold the user's own staged work in an
-            // in-folder repository) is left exactly as it was.
-            error = tr("Some of your current files could not be saved first, so nothing was restored.") + "\n\n"
-                    + error;
+            // A restore must never run unless everything it may overwrite is saved first
             return Result::Failed;
         }
         // Some files could not be read; keep going with the rest but tell the user
@@ -610,12 +688,13 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
         }
     }
 
-    if (createCheckpoint(tr("Before restoring to ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Safety)
-        == Result::Failed) {
+    const StoreLock lock(this);
+    if (!lock.locked) {
         return false;
     }
-    if (safetyId) {
-        *safetyId = headId();
+    if (!saveBeforeRestore(target, {}, tr("Before restoring to ‘%1’").arg(referenceName(target)), nullptr,
+                           safetyId)) {
+        return false;
     }
 
     const CmdResult restored = git({QStringLiteral("restore"), QStringLiteral("--source=") + target.id,
@@ -628,24 +707,303 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
     return createCheckpoint(tr("Restored to ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Restore) != Result::Failed;
 }
 
-bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QString *safetyId)
+// What a restore will overwrite or delete is decided by what is really on disk,
+// not by git's listings (which skip ignored, unreadable or oddly named entries):
+// every target path, every folder above it, and everything inside a folder that
+// the checkpoint has as a file. Entries there that git doesn't track yet are
+// force-added so the safety checkpoint keeps them. Anything that can't be
+// inspected or saved stops the restore before it changes a thing.
+//   affected: the restored paths plus existing non-folders that stand where the
+//   checkpoint needs a folder; restoring exactly these from the safety checkpoint
+//   undoes the restore.
+bool Git::stageRestoreCollisions(const Checkpoint &target, const QStringList &files, QStringList *affected,
+                                 QByteArray *staged)
 {
-    error.clear();
-    if (files.isEmpty()) {
-        return true;
+    const QString unsafeNames
+        = tr("Some file names here are not valid text, so Restore GUI can't restore them safely.");
+    auto readable = [](const QByteArray &path) { return QString::fromUtf8(path).toUtf8() == path; };
+
+    QStringList treeArgs {QStringLiteral("ls-tree"), QStringLiteral("-r"), QStringLiteral("-z"),
+                          QStringLiteral("--name-only"), target.id, QStringLiteral("--")};
+    treeArgs += files;
+    const CmdResult tree = git(treeArgs);
+    if (!tree.ok()) {
+        setError(tree);
+        return false;
     }
-    if (createCheckpoint(tr("Before restoring files from ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Safety)
-        == Result::Failed) {
+    QSet<QByteArray> targets;
+    QSet<QByteArray> ancestors; // folders the checkpoint needs
+    for (const QByteArray &path : tree.out.split('\0')) {
+        if (path.isEmpty()) {
+            continue;
+        }
+        if (!readable(path)) {
+            error = unsafeNames;
+            return false;
+        }
+        targets.insert(path);
+        for (qsizetype slash = path.indexOf('/'); slash > 0; slash = path.indexOf('/', slash + 1)) {
+            ancestors.insert(path.left(slash));
+        }
+    }
+
+    QSet<QByteArray> blockers;
+    QSet<QByteArray> existing; // non-folders the restore will overwrite or delete
+    if (folderExists()) {
+        // Folders first, shallowest first: nothing below a file or symlink is ever looked at
+        // (find would otherwise resolve a symlink in the middle of a path)
+        QMap<int, QList<QByteArray>> byDepth;
+        for (const QByteArray &path : std::as_const(ancestors)) {
+            byDepth[int(path.count('/'))].append(path);
+        }
+        QHash<QByteArray, char> types;
+        auto reachable = [&types](const QByteArray &path) { // every folder above it is a real folder
+            for (qsizetype slash = path.indexOf('/'); slash > 0; slash = path.indexOf('/', slash + 1)) {
+                if (types.value(path.left(slash)) != 'd') {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (auto level = byDepth.cbegin(); level != byDepth.cend(); ++level) {
+            QList<QByteArray> probe;
+            for (const QByteArray &path : level.value()) {
+                if (reachable(path)) {
+                    probe.append(path);
+                }
+            }
+            if (!probePaths(probe, &types)) {
+                return false;
+            }
+        }
+        for (auto it = types.cbegin(); it != types.cend(); ++it) {
+            if (it.value() != 'd') {
+                blockers.insert(it.key()); // a file or symlink where the checkpoint has a folder
+                existing.insert(it.key());
+            }
+        }
+        QList<QByteArray> probe;
+        for (const QByteArray &path : std::as_const(targets)) {
+            if (reachable(path)) {
+                probe.append(path);
+            }
+        }
+        QHash<QByteArray, char> targetTypes;
+        if (!probePaths(probe, &targetTypes)) {
+            return false;
+        }
+        for (auto it = targetTypes.cbegin(); it != targetTypes.cend(); ++it) {
+            if (it.value() == 'd') { // a folder where the checkpoint has a file
+                QList<QByteArray> inside;
+                if (!listInside(it.key(), &inside)) {
+                    return false;
+                }
+                for (const QByteArray &path : std::as_const(inside)) {
+                    existing.insert(path);
+                }
+            } else {
+                existing.insert(it.key());
+            }
+        }
+    }
+
+    const CmdResult index = git({QStringLiteral("ls-files"), QStringLiteral("-z"), QStringLiteral("--cached")});
+    if (!index.ok()) {
+        setError(index);
+        return false;
+    }
+    const QList<QByteArray> indexList = index.out.split('\0');
+    const QSet<QByteArray> tracked(indexList.cbegin(), indexList.cend());
+    QByteArray toAdd; // NUL-separated raw paths
+    for (const QByteArray &path : std::as_const(existing)) {
+        if (!readable(path)) {
+            error = unsafeNames;
+            return false;
+        }
+        if (!tracked.contains(path)) {
+            toAdd += path + '\0';
+        }
+    }
+    if (!toAdd.isEmpty() && (storageMode == Storage::InFolder || elevate)) {
+        // Saving these means staging them; in a repository other git programs also use (in-folder),
+        // or a store that isn't locked yet (system folders), that can't be undone safely if the
+        // checkpoint then fails. Let the user move them instead.
+        QStringList names;
+        for (const QByteArray &path : toAdd.split('\0')) {
+            if (!path.isEmpty() && names.size() < 5) {
+                names << QString::fromUtf8(path);
+            }
+        }
+        error = tr("Some files that are not in any checkpoint are in the way of this restore. Move or rename "
+                   "them, then try again:")
+                + QStringLiteral("\n") + names.join('\n');
+        return false;
+    }
+    if (!toAdd.isEmpty()) {
+        // update-index takes the exact paths; "git add" finds files by listing folders and silently
+        // skips what it can't list (a folder with permission to enter but not to read). It writes
+        // all entries or none, and without --replace it refuses to push out an existing index entry
+        // (a file where a folder is now, or the other way round), so a refusal changes nothing.
+        const CmdResult added = git({QStringLiteral("update-index"), QStringLiteral("--add"), QStringLiteral("-z"),
+                                     QStringLiteral("--stdin")},
+                                    toAdd);
+        if (!added.ok()) {
+            setError(added);
+            return false;
+        }
+        *staged = toAdd;
+    }
+
+    if (affected) {
+        // A path inside another listed path is covered by it (and would no longer match after
+        // that one is restored, e.g. "sub/out" once the file "sub" is back)
+        QSet<QString> all(files.cbegin(), files.cend());
+        for (const QByteArray &blocker : std::as_const(blockers)) {
+            all.insert(QString::fromUtf8(blocker));
+        }
+        affected->clear();
+        for (const QString &path : std::as_const(all)) {
+            bool covered = false;
+            for (qsizetype slash = path.indexOf('/'); slash > 0 && !covered; slash = path.indexOf('/', slash + 1)) {
+                covered = all.contains(path.left(slash));
+            }
+            if (!covered) {
+                *affected << path;
+            }
+        }
+        affected->sort();
+    }
+    return true;
+}
+
+// Runs find (as the same user as the restore) on paths in the work tree. Never follows symlinks.
+CmdResult Git::find(const QStringList &args)
+{
+    return Cmd::run(QStringLiteral("/usr/bin/env"),
+                    QStringList {QStringLiteral("LC_ALL=C"), QStringLiteral("/usr/bin/find"), QStringLiteral("-P")}
+                        + args,
+                    elevate);
+}
+
+// Type of each existing path ('d' folder, 'f' file, 'l' symlink, ...); missing ones are left out.
+// Fails if any path can't be inspected (for example a folder without permission).
+bool Git::probePaths(const QList<QByteArray> &paths, QHash<QByteArray, char> *types)
+{
+    const QByteArray prefix = workTree.toUtf8() + '/';
+    constexpr qsizetype chunk = 1000;
+    for (qsizetype i = 0; i < paths.size(); i += chunk) {
+        QStringList args;
+        for (const QByteArray &path : paths.mid(i, chunk)) {
+            args << QString::fromUtf8(prefix + path);
+        }
+        args << QStringLiteral("-maxdepth") << QStringLiteral("0") << QStringLiteral("-printf")
+             << QStringLiteral("%y\\0%p\\0");
+        const CmdResult result = find(args);
+        if (result.authCancelled) {
+            setError(result);
+            return false;
+        }
+        for (const QByteArray &line : result.err.split('\n')) {
+            // Missing paths are fine: nothing there to lose
+            if (!line.isEmpty() && !line.endsWith(": No such file or directory") && !line.endsWith(": Not a directory")) {
+                error = tr("Some files in this folder could not be checked, so nothing was restored.") + "\n\n"
+                        + QString::fromUtf8(result.err).trimmed();
+                return false;
+            }
+        }
+        const QList<QByteArray> fields = result.out.split('\0');
+        for (qsizetype f = 0; f + 1 < fields.size(); f += 2) {
+            if (!fields.at(f).isEmpty() && fields.at(f + 1).startsWith(prefix)) {
+                types->insert(fields.at(f + 1).mid(prefix.size()), fields.at(f).at(0));
+            }
+        }
+    }
+    return true;
+}
+
+// Every non-folder entry inside a folder of the work tree (relative paths)
+bool Git::listInside(const QByteArray &folder, QList<QByteArray> *entries)
+{
+    const CmdResult result = find({QString::fromUtf8(workTree.toUtf8() + '/' + folder), QStringLiteral("-mindepth"),
+                                   QStringLiteral("1"), QStringLiteral("-printf"), QStringLiteral("%y\\0%P\\0")});
+    if (!result.ok() || !result.err.trimmed().isEmpty()) {
+        if (result.authCancelled) {
+            setError(result);
+        } else {
+            error = tr("Some files in this folder could not be checked, so nothing was restored.") + "\n\n"
+                    + QString::fromUtf8(result.err).trimmed();
+        }
+        return false;
+    }
+    const QList<QByteArray> fields = result.out.split('\0');
+    for (qsizetype f = 0; f + 1 < fields.size(); f += 2) {
+        if (!fields.at(f).isEmpty() && fields.at(f) != "d") {
+            entries->append(folder + '/' + fields.at(f + 1));
+        }
+    }
+    return true;
+}
+
+// Saves everything a restore may change; if that fails the work tree is not changed. The index
+// is never copied back from an old snapshot: when the strict "git add" fails it writes nothing,
+// and the entries this function added itself (only in the app's own, locked stores) are taken
+// out again. A failure after a successful "git add" (e.g. the commit itself) leaves that staging.
+bool Git::saveBeforeRestore(const Checkpoint &target, const QStringList &files, const QString &label,
+                            QStringList *affected, QString *safetyId)
+{
+    QByteArray staged;
+    bool ok = stageRestoreCollisions(target, files, affected, &staged);
+    if (ok && createCheckpoint(label, Checkpoint::Kind::Safety) == Result::Failed) {
+        ok = false;
+        if (!staged.isEmpty()) {
+            const QString reason = error;
+            const CmdResult removed = git({QStringLiteral("update-index"), QStringLiteral("--force-remove"),
+                                           QStringLiteral("-z"), QStringLiteral("--stdin")},
+                                          staged);
+            error = reason;
+            if (!removed.ok()) {
+                error += QStringLiteral("\n\n") + tr("Also, some files could not be unstaged again:") + ' '
+                         + removed.errText();
+            }
+        }
+    }
+    if (!ok) {
+        const QString reason = error;
+        error = tr("Some of your current files could not be saved first, so nothing was restored.");
+        if (!reason.isEmpty() && !reason.startsWith(error)) {
+            error += QStringLiteral("\n\n") + reason;
+        }
         return false;
     }
     if (safetyId) {
         *safetyId = headId();
     }
+    return true;
+}
+
+bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QString *safetyId, QStringList *affected)
+{
+    error.clear();
+    if (files.isEmpty()) {
+        return true;
+    }
+    const StoreLock lock(this);
+    if (!lock.locked) {
+        return false;
+    }
+    QStringList changed;
+    if (!saveBeforeRestore(target, files, tr("Before restoring files from ‘%1’").arg(referenceName(target)), &changed,
+                           safetyId)) {
+        return false;
+    }
+    if (affected) {
+        *affected = changed;
+    }
 
     // Files that did not exist in the checkpoint are removed by git restore
     QStringList args {QStringLiteral("restore"), QStringLiteral("--source=") + target.id, QStringLiteral("--staged"),
                       QStringLiteral("--worktree"), QStringLiteral("--")};
-    args += files;
+    args += files; // only what was asked for; "changed" (with blocking entries) is for Undo
     const CmdResult restored = git(args);
     if (!restored.ok()) {
         setError(restored);
@@ -654,11 +1012,10 @@ bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QStri
     const QString label = files.size() == 1
                               ? tr("Restored %1 from ‘%2’").arg(QFileInfo(files.first()).fileName(), referenceName(target))
                               : tr("Restored %n file(s) from ‘%1’", nullptr, int(files.size())).arg(referenceName(target));
-    // git restore already staged the files (and removed the ones that did not exist then);
-    // "git add" would fail on those removed paths, so commit just these paths directly
-    QStringList commitArgs {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--no-verify"),
-                            QStringLiteral("--cleanup=whitespace"), QStringLiteral("-F"), QStringLiteral("-"), QStringLiteral("--")};
-    commitArgs += files;
+    // The safety checkpoint left the index equal to it, and git restore --staged staged exactly
+    // the restored paths (including removals and file/folder swaps), so commit the index as it is
+    const QStringList commitArgs {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--no-verify"),
+                                  QStringLiteral("--cleanup=whitespace"), QStringLiteral("-F"), QStringLiteral("-")};
     const CmdResult committed = git(commitArgs, commitMessage(label, Checkpoint::Kind::Restore).toUtf8());
     if (!committed.ok() && !git({QStringLiteral("diff"), QStringLiteral("--cached"), QStringLiteral("--quiet")}).ok()) {
         setError(committed);
@@ -670,6 +1027,10 @@ bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QStri
 bool Git::deleteAllCheckpoints()
 {
     error.clear();
+    const StoreLock lock(this); // held until the store is gone
+    if (!lock.locked) {
+        return false;
+    }
     if (elevate) {
         const CmdResult result
             = Cmd::run(QStringLiteral("/bin/rm"), {QStringLiteral("-rf"), QStringLiteral("--"), repoDir}, true);

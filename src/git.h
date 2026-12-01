@@ -24,9 +24,14 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QHash>
 #include <QList>
 #include <QString>
 #include <QStringList>
+
+#include <memory>
+
+class QLockFile;
 
 #include "cmd.h"
 
@@ -98,9 +103,13 @@ public:
     // a restore can always be undone. safetyId receives that checkpoint (or the
     // latest checkpoint if nothing needed saving).
     bool restoreFolder(const Checkpoint &target, QString *safetyId = nullptr);
-    bool restoreFiles(const Checkpoint &target, const QStringList &files, QString *safetyId = nullptr);
+    // affected receives every path that was changed (the files plus entries that stood where the
+    // checkpoint needs a folder); restoring those from the safety checkpoint undoes the restore
+    bool restoreFiles(const Checkpoint &target, const QStringList &files, QString *safetyId = nullptr,
+                      QStringList *affected = nullptr);
     bool deleteAllCheckpoints();
 
+    static void setStoreRootsForTesting(const QString &user, const QString &system);
     [[nodiscard]] static QString userStoreRoot();
     [[nodiscard]] static QString systemStoreRoot();
     [[nodiscard]] static QStringList protectedFolders(); // folders with a store in the user's central store
@@ -116,8 +125,29 @@ private:
     QString error;
     bool authCancelled {false};
 
+    std::shared_ptr<QLockFile> storeLock;
+    int lockDepth {0};
+
     CmdResult git(const QStringList &args, const QByteArray &input = {});
+    // Only one Restore GUI process (window, scheduled job, reminder) writes to a store at a time
+    bool lockStore();
+    void unlockStore();
+    struct StoreLock {
+        Git *owner;
+        bool locked;
+        explicit StoreLock(Git *git) : owner(git), locked(git->lockStore()) { }
+        ~StoreLock() { if (locked) owner->unlockStore(); }
+        StoreLock(const StoreLock &) = delete;
+        StoreLock &operator=(const StoreLock &) = delete;
+    };
     bool ensureRepo();
+    bool stageRestoreCollisions(const Checkpoint &target, const QStringList &files, QStringList *affected,
+                                QByteArray *staged);
+    CmdResult find(const QStringList &args);
+    bool probePaths(const QList<QByteArray> &paths, QHash<QByteArray, char> *types);
+    bool listInside(const QByteArray &folder, QList<QByteArray> *entries);
+    bool saveBeforeRestore(const Checkpoint &target, const QStringList &files, const QString &label,
+                           QStringList *affected, QString *safetyId);
     [[nodiscard]] bool repoExists();
     [[nodiscard]] QString headId();
     [[nodiscard]] static QString storeName(const QString &folder);
