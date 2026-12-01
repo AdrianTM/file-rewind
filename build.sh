@@ -67,6 +67,83 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# This package's own build outputs in the parent folder, which other projects share. Their names are
+# exactly "<source>_<version>_<kind>.<ext>" for the version being built (epoch left out), where kind
+# is a Debian architecture, "all" or "source": the .build logs, .buildinfo files and .changes
+# manifests, and the files each manifest lists.
+package_names() {
+    local source version kind file
+    source=$(dpkg-parsechangelog -S Source)
+    version=$(dpkg-parsechangelog -S Version)
+    version=${version#*:}
+    PREFIX="../${source}_${version}_"
+    local -A kinds=([all]=1 [source]=1)
+    while read -r kind; do
+        kinds[$kind]=1
+    done < <(dpkg-architecture -L)
+    LOGS=()
+    MANIFESTS=()
+    for file in "$PREFIX"*; do
+        kind=${file#"$PREFIX"}
+        case $kind in
+        *.build | *.buildinfo | *.changes) ;;
+        *) continue ;;
+        esac
+        # a regular file (not a link to someone else's), with a real kind before the extension
+        if [[ -f $file && ! -L $file && -n ${kinds[${kind%.*}]:-} ]]; then
+            if [[ $kind == *.changes ]]; then
+                MANIFESTS+=("$file")
+            else
+                LOGS+=("$file")
+            fi
+        fi
+    done
+}
+
+# Everything to move into debs/, each path once; fails (moving nothing) unless there is at least
+# one manifest, every manifest can be read and lists files, and every listed file is there
+package_artifacts() {
+    package_names
+    ARTIFACTS=()
+    local -A seen=()
+    local file listed files
+    if ((${#MANIFESTS[@]} == 0)); then
+        echo "No .changes file for this version was found next to the source folder" >&2
+        return 1
+    fi
+    for file in "${LOGS[@]}" "${MANIFESTS[@]}"; do
+        seen[$file]=1
+        ARTIFACTS+=("$file")
+    done
+    for file in "${MANIFESTS[@]}"; do
+        # The "Files" field, read as dpkg reads it (Deb822): one "md5sum size section priority name"
+        # entry per line
+        if ! files=$(perl -MDpkg::Control -e '
+                my $changes = Dpkg::Control->new(type => CTRL_FILE_CHANGES);
+                $changes->load($ARGV[0]);
+                my $list = $changes->{Files} // exit 2;
+                for (split /\n/, $list) {
+                    my @entry = split " ";
+                    next unless @entry;
+                    exit 2 unless @entry == 5;
+                    print "$entry[4]\n";
+                }' "$file") || [[ -z $files ]]; then
+            echo "Cannot read the list of files in $file" >&2
+            return 1
+        fi
+        while read -r listed; do
+            if [[ $listed == */* || ! -f ../$listed || -L ../$listed ]]; then
+                echo "$file lists $listed, which is not next to the source folder" >&2
+                return 1
+            fi
+            if [[ -z ${seen[../$listed]:-} ]]; then
+                seen[../$listed]=1
+                ARTIFACTS+=("../$listed")
+            fi
+        done <<<"$files"
+    done
+}
+
 # Build Debian package
 if [ "$DEBIAN_BUILD" = true ]; then
     echo "Building Debian package..."
@@ -74,19 +151,14 @@ if [ "$DEBIAN_BUILD" = true ]; then
 
     echo "Creating debs directory and moving debian artifacts..."
     mkdir -p debs
-    mv ../*.deb debs/ 2>/dev/null || true
-    mv ../*.changes debs/ 2>/dev/null || true  
-    mv ../*.dsc debs/ 2>/dev/null || true
-    mv ../*.tar.* debs/ 2>/dev/null || true
-    mv ../*.buildinfo debs/ 2>/dev/null || true
-    mv ../*build* debs/ 2>/dev/null || true
+    package_artifacts || exit 1
+    mv -- "${ARTIFACTS[@]}" debs/
 
     echo "Cleaning build directory and debian artifacts..."
     rm -rf "$BUILD_DIR"
     rm -f debian/*.debhelper.log debian/*.substvars debian/files
     rm -rf debian/.debhelper/ debian/restore-gui/ obj-*/
     rm -f translations/*.qm src/version.h
-    rm -f ../*build* ../*.buildinfo 2>/dev/null || true
 
     echo "Debian package build completed!"
     echo "Debian artifacts moved to debs/ directory"
@@ -100,7 +172,11 @@ if [ "$CLEAN" = true ]; then
     rm -f debian/*.debhelper.log debian/*.substvars debian/files
     rm -rf debian/.debhelper/ debian/restore-gui/ obj-*/
     rm -f translations/*.qm src/version.h
-    rm -f ../*build* ../*.buildinfo 2>/dev/null || true
+    # This version's own debuild logs in the parent folder, by exact name (its packages stay)
+    package_names
+    if ((${#LOGS[@]})); then
+        rm -f -- "${LOGS[@]}"
+    fi
 fi
 
 # Create build directory
