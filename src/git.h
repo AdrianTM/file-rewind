@@ -25,10 +25,15 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QHash>
+#include <QSet>
 #include <QList>
+#include <QCryptographicHash>
 #include <QString>
 #include <QStringList>
 
+#include <sys/types.h>
+
+#include <functional>
 #include <memory>
 
 
@@ -51,6 +56,8 @@ struct FileChange {
     };
     Kind kind {Kind::Modified};
     QString path; // relative to the folder
+    bool permissionsOnly {false}; // same contents; permissions or owner differ
+    bool folder {false};          // a folder (empty path: the protected folder itself)
 };
 
 // A checkpoint in which one particular file changed
@@ -66,12 +73,36 @@ struct FileVersion {
 //   /var/lib/restore-gui/<name>-<hash>.git         (system folders, run through pkexec)
 // Folders that already contain a .git directory (made by older versions of
 // this program) keep using it.
+class TestGit;
+
 class Git
 {
     Q_DECLARE_TR_FUNCTIONS(Git)
 
 public:
     enum class Storage { Central, InFolder };
+    struct FileMeta {
+        uint mode {0}; // permission bits (as find's %m prints them)
+        uint uid {0};
+        uint gid {0};
+        char type {'f'}; // find's %y: f, d, l, ...
+        bool operator==(const FileMeta &) const = default;
+    };
+    using Metadata = QHash<QByteArray, FileMeta>; // by path relative to the folder
+    struct PlanEntry {
+        QByteArray path; // "." for the folder itself
+        char type {'f'};
+        FileMeta wanted;
+        QByteArray object; // git object id of a file or link
+        bool hasMeta {false};
+        // Filled in by the check:
+        bool existed {false};    // found on disk (right type) before the restore
+        bool rewritten {false};  // a file or link the restore (re)creates
+        dev_t dev {0};           // identity of what existed
+        ino_t ino {0};
+        bool expectBlob {false}; // expected: a git blob id (hex) of the bytes, or the SHA-1 of them
+        QByteArray expected;
+    };
 
     Git() = default;
     explicit Git(const QString &folder);
@@ -83,6 +114,7 @@ public:
     [[nodiscard]] bool needsElevation() const { return elevate; }
     [[nodiscard]] bool folderExists() const;
     [[nodiscard]] QString lastError() const { return error; }
+    [[nodiscard]] QString lastWarning() const { return warning; } // e.g. owners a restore did not set
     [[nodiscard]] bool lastAuthCancelled() const { return authCancelled; }
 
     [[nodiscard]] bool isProtected(); // has at least one checkpoint
@@ -110,6 +142,18 @@ public:
 
     static void setStoreRootsForTesting(const QString &user, const QString &system);
     static void setForceElevationForTesting(bool on); // treat new folders as system folders
+    static void setActAsRootForTesting(int uid);      // behave as root (system store), trusting uid
+    static void setFailMetadataForTesting(bool on);   // make applying metadata fail
+    static void setFailRecordForTesting(bool on);     // make recording metadata fail
+    // Used as root for the helper: metadata derived from the trusted store and the folder only
+    bool recordMetadataHere(const QStringList &selection);
+    bool applyMetadataHere(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole);
+    bool checkPrivateCreationHere(const QString &targetId, const QString &safetyId, const QStringList &files,
+                                  bool whole);
+    bool restoreCheckoutHere(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole);
+    // The lock holder a privileged restore belongs to (given by the helper, which verified it)
+    void setLockHolder(const QString &token) { lockHolder = token; }
+    static void setLockHolderForTesting(const QString &token); // pretend to be a later lock holder
     static void setLockWaitForTesting(int milliseconds);
     static void setRootTrustCheckForTesting(int uid);  // apply the root-only checks, trusting uid (-1: off)
     // Nobody but root (or uid) can change any part of the path: no symlinks, no group/other write
@@ -126,11 +170,13 @@ public:
     [[nodiscard]] static QString referenceName(const Checkpoint &checkpoint);
 
 private:
+    friend class ::TestGit; // takes and gives up the lock around single restore steps
     QString workTree;
     QString repoDir;
     Storage storageMode {Storage::Central};
     bool elevate {false};
     QString error;
+    QString warning;
     QString untrusted; // why root must not use this folder's checkpoints
     QString suppliedPath; // the folder as given, before resolving symlinks
     bool rootMode {false};
@@ -140,6 +186,9 @@ private:
 
     std::shared_ptr<int> lockFd; // flock()ed lock file descriptor
     int lockDepth {0};
+    QString lockHolder; // set: running for the helper on behalf of this lock holder
+    QString acquisition; // names this object's current holding of the lock
+    QCryptographicHash::Algorithm objectHash {QCryptographicHash::Sha1}; // the store's object ids
 
     CmdResult git(const QStringList &args, const QByteArray &input = {});
     // Only one Restore GUI process (window, scheduled job, reminder) writes to a store at a time
@@ -154,6 +203,36 @@ private:
         StoreLock &operator=(const StoreLock &) = delete;
     };
     bool ensureRepo();
+    enum class MetaStatus { None, Ok, Failed };
+    bool scanMetadata(Metadata *out);
+    bool statPaths(const QList<QByteArray> &paths, Metadata *out);
+    bool scanMetadataFor(const QSet<QByteArray> &needed, Metadata *out);
+    void addPermissionChanges(const QString &id, QList<FileChange> *changes);
+    MetaStatus readMetadata(const QString &id, Metadata *out);
+    bool currentMetadata(const QStringList &selection, Metadata *out, Metadata *previous);
+    bool metadataChanged(const QStringList &selection, bool *changed);
+    bool recordMetadata(const QStringList &selection);
+    bool applyMetadata(const Checkpoint &target, const QString &safetyId, const QStringList &files, bool whole);
+    bool checkPrivateCreation(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole);
+    bool restoreCheckout(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole);
+    [[nodiscard]] QString holderToken() const;
+    bool validScope(const QStringList &files, bool whole);
+    bool checkUnchanged(PlanEntry *entry, const struct stat &found);
+    bool restoreInProgress(const QString &targetId, const QString &safetyId);
+    QHash<QByteArray, char> treeTypes(const QString &id, const QStringList &files, bool *ok,
+                                      QHash<QByteArray, QByteArray> *objects = nullptr);
+    bool buildPlan(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole,
+                   QList<PlanEntry> *plan);
+    bool expectedContents(QList<PlanEntry> *plan);
+    [[nodiscard]] QString planPath() const;
+    // A plan is checked, then its restore is done, then its permissions are applied
+    enum class PlanState : qint8 { Checked = 1, Restored = 2 };
+    bool savePlan(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole,
+                  PlanState state, const QList<PlanEntry> &plan);
+    bool loadPlan(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole,
+                  PlanState state, QList<PlanEntry> *plan);
+    bool removePlan();
+    static CmdResult privately(const std::function<CmdResult()> &operation);
     void checkRootTrust();
     bool createFolderSafely(const QString &path);
     bool stageRestoreCollisions(const Checkpoint &target, const QStringList &files, QStringList *affected,

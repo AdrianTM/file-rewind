@@ -943,14 +943,24 @@ void MainWindow::showChangesForSelection()
         const FileChange &change = shownChanges.at(i);
         const QFileInfo info(change.path);
         auto *row = new QTreeWidgetItem(changesTree);
-        row->setText(0, info.fileName());
-        row->setIcon(0, iconForFile(change.path));
-        row->setCheckState(0, keepChecked.contains(change.path) ? Qt::Checked : Qt::Unchecked);
-        row->setToolTip(0, change.path);
+        row->setText(0, change.path.isEmpty() ? folderName->text() : info.fileName());
+        row->setIcon(0, change.folder ? folderThemeIcon() : iconForFile(change.path));
+        if (change.folder) {
+            // A folder's permissions come back only with "Restore whole folder" (restoring it as a
+            // selection would also restore everything inside it)
+            row->setToolTip(0, tr("This folder's permissions changed. “Restore whole folder” puts them back."));
+        } else {
+            row->setCheckState(0, keepChecked.contains(change.path) ? Qt::Checked : Qt::Unchecked);
+            row->setToolTip(0, change.path);
+        }
         QString what;
         switch (change.kind) {
         case FileChange::Kind::Modified:
-            what = nowSelected() ? tr("Changed") : tr("Changed since then");
+            if (change.permissionsOnly) {
+                what = nowSelected() ? tr("Permissions changed") : tr("Permissions changed since then");
+            } else {
+                what = nowSelected() ? tr("Changed") : tr("Changed since then");
+            }
             break;
         case FileChange::Kind::Added:
             what = nowSelected() ? tr("New") : tr("New since then");
@@ -1019,8 +1029,9 @@ void MainWindow::updateActions()
 {
     const auto change = currentChange();
     const int checked = int(checkedChanges().size());
-    pushCompare->setEnabled(change && change->kind == FileChange::Kind::Modified && git.folderExists());
-    pushOpenOld->setEnabled(change && change->kind != FileChange::Kind::Added);
+    pushCompare->setEnabled(change && change->kind == FileChange::Kind::Modified && !change->permissionsOnly
+                            && git.folderExists());
+    pushOpenOld->setEnabled(change && change->kind != FileChange::Kind::Added && !change->folder);
     pushRestoreFiles->setEnabled(checked > 0 && git.folderExists());
     pushRestoreFiles->setText(checked > 0 ? tr("Restore %n checked file(s)", nullptr, checked)
                                           : tr("Restore checked files"));
@@ -1264,6 +1275,17 @@ void MainWindow::createCheckpoint()
     }
 }
 
+// What a restore could not put back (owners, special permission bits), for the notification
+QString MainWindow::restoreWarning() const
+{
+    const QString warning = git.lastWarning();
+    if (warning.isEmpty()) {
+        return {};
+    }
+    return QStringLiteral("<br><small>%1</small>")
+        .arg(htmlEscape(warning.section('\n', 0, 3)).replace('\n', QStringLiteral("<br>")));
+}
+
 QString MainWindow::formatSize(qint64 bytes) const
 {
     return locale().formattedDataSize(bytes, 1, QLocale::DataSizeTraditionalFormat);
@@ -1351,9 +1373,10 @@ void MainWindow::restoreWholeFolder()
         showFailure(tr("The folder could not be restored."));
         return;
     }
-    notification->showMessage(NotificationBar::Type::Success,
+    notification->showMessage(git.lastWarning().isEmpty() ? NotificationBar::Type::Success : NotificationBar::Type::Warning,
                               tr("<b>Restored “%1”.</b> The files you had before were saved as a checkpoint.")
-                                  .arg(htmlEscape(Git::displayLabel(target))),
+                                      .arg(htmlEscape(Git::displayLabel(target)))
+                                  + restoreWarning(),
                               tr("Undo"), [this, safetyId] {
                                   for (const Checkpoint &checkpoint : std::as_const(checkpointList)) {
                                       if (checkpoint.id == safetyId) {
@@ -1364,8 +1387,9 @@ void MainWindow::restoreWholeFolder()
                                           if (!undone) {
                                               showFailure(tr("The restore could not be undone."));
                                           } else {
-                                              notification->showMessage(NotificationBar::Type::Success,
-                                                                        tr("The restore was undone."));
+                                              notification->showMessage(git.lastWarning().isEmpty() ? NotificationBar::Type::Success
+                                                                                                   : NotificationBar::Type::Warning,
+                                                                        tr("The restore was undone.") + restoreWarning());
                                           }
                                           return;
                                       }
@@ -1428,8 +1452,9 @@ void MainWindow::runRestoreFiles(const Checkpoint &target, const QStringList &fi
         return;
     }
     notification->showMessage(
-        NotificationBar::Type::Success,
-        tr("<b>Restored %n file(s)</b> from “%1”.", nullptr, int(files.size())).arg(htmlEscape(Git::displayLabel(target))),
+        git.lastWarning().isEmpty() ? NotificationBar::Type::Success : NotificationBar::Type::Warning,
+        tr("<b>Restored %n file(s)</b> from “%1”.", nullptr, int(files.size())).arg(htmlEscape(Git::displayLabel(target)))
+            + restoreWarning(),
         tr("Undo"), [this, safetyId, changed] {
             for (const Checkpoint &checkpoint : std::as_const(checkpointList)) {
                 if (checkpoint.id == safetyId) {
@@ -1440,7 +1465,9 @@ void MainWindow::runRestoreFiles(const Checkpoint &target, const QStringList &fi
                     if (!undone) {
                         showFailure(tr("The restore could not be undone."));
                     } else {
-                        notification->showMessage(NotificationBar::Type::Success, tr("The restore was undone."));
+                        notification->showMessage(git.lastWarning().isEmpty() ? NotificationBar::Type::Success
+                                                                                     : NotificationBar::Type::Warning,
+                                                  tr("The restore was undone.") + restoreWarning());
                     }
                     return;
                 }
@@ -1832,6 +1859,9 @@ void MainWindow::changesContextMenu(const QPoint &pos)
     }
     changesTree->setCurrentItem(item);
     const auto change = currentChange();
+    if (!change || change->folder) {
+        return; // a folder's permissions only come back with the whole folder
+    }
     QMenu menu(this);
     const QString historyPath = change->path;
     menu.addAction(tr("Show all versions of this file…"), this, [this, historyPath] { showFileHistory(historyPath); });

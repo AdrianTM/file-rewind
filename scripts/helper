@@ -16,6 +16,13 @@
 # *   unlock   STORE FOLDER              release it
 # *   schedule STORE FOLDER off|hourly|daily|weekly|startup
 # *   clean-schedules                   drop jobs older versions wrote (run on install/upgrade)
+# *   metadata        STORE FOLDER      mode, owner and type of FOLDER and everything in it
+# *   record-metadata STORE FOLDER -- [PATH...]
+# *   apply-metadata  STORE FOLDER TARGET SAFETY whole|files -- [PATH...]
+# *                   save / restore file permissions; both run the installed program as root,
+# *                   which derives them from the trusted store and the folder (never the caller)
+# *   check-restore   STORE FOLDER TARGET SAFETY whole|files -- [PATH...]
+# *                   before a restore: refuse if a file couldn't be created privately
 # *
 # * Only the exact git command lines the program produces are accepted (see GIT_FORMS).
 # *
@@ -29,6 +36,7 @@
 # * refused before git or the file system is touched.
 # **********************************************************************
 set -u
+umask 077 # whatever is created (restored files, stores) starts private
 export LC_ALL=C
 export GIT_EDITOR=false GIT_SEQUENCE_EDITOR=false GIT_PAGER=cat PAGER=cat GIT_TERMINAL_PROMPT=0
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -215,12 +223,25 @@ git_command() {
     GITCMD=("$GIT" --no-pager -c "safe.directory=*" -c core.quotepath=off -c core.hooksPath=/dev/null
         -c core.editor=false -c sequence.editor=false -c core.pager=cat -c core.fsmonitor=false
         -c commit.gpgsign=false -c "user.name=$NAME" -c "user.email=$EMAIL"
-        --no-optional-locks --literal-pathspecs "--git-dir=$STORE" "--work-tree=$FOLDER")
+        --no-optional-locks --literal-pathspecs "--git-dir=$STORE")
     if [[ $KIND == central ]]; then
         GITCMD+=(-c core.excludesFile=/dev/null)
     fi
     if [[ -d $FOLDER ]]; then
-        GITCMD+=(-C "$FOLDER")
+        GITCMD+=("--work-tree=$FOLDER" -C "$FOLDER")
+    else
+        # A deleted folder: only commands that don't touch a work tree (op_git checks). git rejects a
+        # missing work tree (also the one in the store's settings), so they get an empty, private
+        # folder of the central store, which is never removed
+        [[ $KIND == central ]] || die "the folder does not exist"
+        local empty=$SYSTEM_STORE/empty
+        if [[ ! -e $empty && ! -L $empty ]]; then
+            mkdir -m 0700 -- "$empty" || die "cannot create an empty folder"
+        fi
+        if [[ ! -d $empty ]] || ! trusted_entry "$empty"; then
+            die "unexpected empty folder"
+        fi
+        GITCMD+=("--work-tree=$empty")
     fi
 }
 
@@ -243,14 +264,15 @@ git_form_arity() {
     "ls-files -z --others --exclude-standard" | "ls-files -z --cached") echo none ;;
     "ls-tree -r -z --name-only {REV}") echo none ;;
     "ls-tree -r -z --name-only {REV} --") echo any ;;
+    "ls-tree -r -z {REV} --") echo any ;;
     "cat-file blob {BLOB}" | "count-objects -v") echo none ;;
     "add -A --ignore-errors --" | "add -A --no-ignore-errors --") echo some ;;
     "commit -q --no-verify --cleanup=whitespace -F -") echo none ;;
     "commit -q --no-verify --cleanup=whitespace -F - --allow-empty") echo none ;;
     "commit -q --no-verify --cleanup=whitespace -F - --") echo some ;;
     "commit -q --no-verify --cleanup=whitespace -F - --allow-empty --") echo some ;;
-    "restore {SRC} --staged --worktree --") echo some ;;
     "update-index --add -z --stdin" | "update-index --force-remove -z --stdin") echo none ;;
+    "notes --ref=restore-gui-meta show {REV}") echo none ;;
     *) return 1 ;;
     esac
 }
@@ -277,7 +299,7 @@ op_git() {
             form+=" --"
         elif [[ -z $form ]]; then
             case $arg in # the subcommand: one known word
-            rev-parse | log | diff | ls-files | ls-tree | cat-file | count-objects | add | commit | restore | update-index)
+            rev-parse | log | diff | ls-files | ls-tree | cat-file | count-objects | add | commit | update-index | notes)
                 form=$arg ;;
             *) die "git command not allowed" ;;
             esac
@@ -299,6 +321,12 @@ op_git() {
     done
     local arity
     arity=$(git_form_arity "$form") || die "git command not allowed: $form"
+    if [[ ! -d $FOLDER ]]; then # a deleted folder: nothing that uses a work tree
+        case $form in
+        rev-parse* | log* | ls-tree* | cat-file* | count-objects* | "notes --ref=restore-gui-meta show"*) ;;
+        *) die "the folder does not exist" ;;
+        esac
+    fi
     case $arity in
     none) ((${#paths[@]} == 0)) ;;
     one) ((${#paths[@]} == 1)) ;;
@@ -348,6 +376,94 @@ op_walk() {
     exec "$FIND" -P "$FOLDER/$3" -mindepth 1 -printf '%y\0%P\0'
 }
 
+op_metadata() { # STORE FOLDER [-- PATH...]: everything, or just the named entries (by exact path)
+    (($# == 2)) || [[ $# -ge 3 && $3 == -- ]] || die "usage"
+    select_repository "$1" "$2"
+    require_trusted_store
+    [[ -d $FOLDER ]] || exit 0
+    cd -- "$FOLDER" || die "cannot enter the folder"
+    if (($# == 2)); then
+        exec "$FIND" -P . \( -path ./.git -prune \) -o -printf '%m %U %G %y %P\0'
+    fi
+    local -a paths=()
+    local path
+    for path in "${@:4}"; do
+        valid_relative "$path" || die "invalid path"
+        require_trusted_parents "$path" || die "cannot safely check a path"
+        paths+=("./$path")
+    done
+    ((${#paths[@]})) || exit 0
+    exec "$FIND" -P "${paths[@]}" -maxdepth 0 -printf '%m %U %G %y %p\0'
+}
+
+# Recording and applying permissions belong to a checkpoint or restore the caller is doing now
+require_caller_holds_lock() {
+    verified_holder "$(lock_file)" >/dev/null || die "the folder is not locked by the caller"
+}
+
+# The caller's lock holder as "pid:start time": the steps of one restore (check, restore, apply)
+# must all come from the same holder, so a lock given up and taken again starts over
+holder_token() {
+    local holder stat
+    local -a fields
+    holder=$(verified_holder "$(lock_file)") || die "the folder is not locked by the caller"
+    stat=$(<"/proc/$holder/stat") || die "the folder is not locked by the caller"
+    stat=${stat##*) } # the fields after the command name, from the state (field 3) on
+    read -r -a fields <<<"$stat"
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || die "the folder is not locked by the caller"
+    printf '%s:%s' "$holder" "${fields[19]}"
+}
+
+# The program that records and applies metadata as root: only the installed one
+require_installed_program() {
+    if [[ ! -x $PROGRAM ]] || ! trusted_file "$PROGRAM" || ! trusted_path "$PROGRAM"; then
+        die "$PROGRAM is not installed"
+    fi
+}
+
+op_record_metadata() {
+    if (($# < 3)) || [[ $3 != -- ]]; then
+        die "usage"
+    fi
+    select_repository "$1" "$2"
+    require_trusted_store
+    local path
+    for path in "${@:4}"; do
+        valid_relative "$path" || die "invalid path"
+    done
+    require_caller_holds_lock
+    require_installed_program
+    exec "$PROGRAM" --internal-metadata record "$STORE" "$FOLDER" "${@:4}"
+}
+
+# One step of a restore (check, restore, apply), done by the installed program as root for the
+# caller's lock holder: STORE FOLDER TARGET SAFETY whole|files -- PATH...
+restore_step() {
+    local step=$1
+    shift
+    if (($# < 6)) || [[ $6 != -- ]]; then
+        die "usage"
+    fi
+    select_repository "$1" "$2"
+    require_trusted_store
+    [[ $3 =~ ^[0-9a-f]{40}$ && $4 =~ ^[0-9a-f]{40}$ ]] || die "invalid checkpoint"
+    # The whole folder names no paths; files name at least one
+    if ! [[ ($5 == whole && $# -eq 6) || ($5 == files && $# -gt 6) ]]; then
+        die "usage"
+    fi
+    local path
+    for path in "${@:7}"; do
+        valid_relative "$path" || die "invalid path"
+    done
+    if [[ $step == restore && ! -d $FOLDER ]]; then
+        die "the folder does not exist"
+    fi
+    local holder
+    holder=$(holder_token) || exit 3
+    require_installed_program
+    exec "$PROGRAM" --internal-metadata "$step" "$STORE" "$FOLDER" "$holder" "$3" "$4" "$5" "${@:7}"
+}
+
 op_init() { # ignore rules on stdin
     (($# == 2)) || die "usage"
     select_repository "$1" "$2"
@@ -359,7 +475,7 @@ op_init() { # ignore rules on stdin
     local excludes
     excludes=$(head -c 65536)
     git_command
-    "${GITCMD[@]}" init -q || exit
+    "${GITCMD[@]}" init -q --object-format=sha1 || exit
     "$GIT" config --file "$STORE/config" restore-gui.folder "$FOLDER" || exit
     mkdir -p -- "$STORE/info" && printf '%s\n' "$excludes" >"$STORE/info/exclude"
 }
@@ -387,7 +503,7 @@ op_mkdir() {
             rest=""
         fi
         base+=/$part
-        if ! mkdir -m 0755 -- "$base" || ! trusted_entry "$base"; then
+        if ! mkdir -m 0700 -- "$base" || ! trusted_entry "$base"; then # private until its permissions are applied
             die "cannot create the folder"
         fi
     done
@@ -515,9 +631,7 @@ op_schedule() {
         select_repository "$1" "$2"
         require_trusted_store
         # Jobs only ever run the installed program, never one a user could replace
-        if [[ ! -x $PROGRAM ]] || ! trusted_file "$PROGRAM" || ! trusted_path "$PROGRAM"; then
-            die "$PROGRAM is not installed"
-        fi
+        require_installed_program
     fi
     local folder=$2 store=$1 job=""
     if [[ -n $pattern ]]; then
@@ -614,5 +728,10 @@ lock) op_lock "$@" ;;
 unlock) op_unlock "$@" ;;
 schedule) op_schedule "$@" ;;
 clean-schedules) op_clean_schedules "$@" ;;
+metadata) op_metadata "$@" ;;
+record-metadata) op_record_metadata "$@" ;;
+check-restore) restore_step check "$@" ;;
+restore) restore_step restore "$@" ;;
+apply-metadata) restore_step apply "$@" ;;
 *) die "unknown operation" ;;
 esac

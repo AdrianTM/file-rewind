@@ -27,6 +27,8 @@
 #include <QLibraryInfo>
 #include <QLocale>
 #include <QLoggingCategory>
+#include <QRegularExpression>
+#include <QTextStream>
 #include <QTranslator>
 
 #include <cstring>
@@ -84,12 +86,87 @@ int autoCheckpoint(const QString &folder, const QString &store)
         qWarning().noquote() << message;
         return EXIT_FAILURE;
     }
+    if (!message.isEmpty()) { // saved, but with a problem (e.g. permissions not recorded): cron mails it
+        qWarning().noquote() << message;
+    }
     return EXIT_SUCCESS;
+}
+// Run as root by the privileged helper (scripts/helper) for system folders: records or applies file
+// metadata, deriving everything from the trusted store and the folder (the same checks as scheduled
+// runs as root). Arguments:
+//   record STORE FOLDER [PATH...]
+//   apply  STORE FOLDER TARGET SAFETY whole|files [PATH...]   (prints what it withheld)
+//   check  STORE FOLDER TARGET SAFETY whole|files [PATH...]   (can the restore be done exactly?)
+int internalMetadata(const QStringList &args)
+{
+    const bool testMode = !Cmd::isRoot() && qEnvironmentVariableIsEmpty("PKEXEC_UID")
+                          && !qEnvironmentVariableIsEmpty("RESTORE_GUI_HELPER_TEST_ROOT");
+    if (!Cmd::isRoot() && !testMode) {
+        qWarning("only for the privileged helper");
+        return 3;
+    }
+    if (testMode) { // the helper's test locations, the test user standing in for root
+        Git::setStoreRootsForTesting({}, qEnvironmentVariable("RESTORE_GUI_HELPER_TEST_ROOT")
+                                             + QStringLiteral("/var-lib-restore-gui"));
+        Git::setActAsRootForTesting(int(getuid()));
+    }
+    static const QRegularExpression hex(QStringLiteral("^[0-9a-f]{40}$"));
+    static const QRegularExpression holder(QStringLiteral("^[0-9]+:[0-9]+$"));
+    const bool record = args.size() >= 3 && args.at(0) == QLatin1String("record");
+    // check|restore|apply STORE FOLDER HOLDER TARGET SAFETY whole|files PATH...: one restore, for the
+    // lock holder the helper verified
+    const QString step = args.value(0);
+    const bool restoreStep = args.size() >= 7
+                             && (step == QLatin1String("check") || step == QLatin1String("restore")
+                                 || step == QLatin1String("apply"))
+                             && holder.match(args.at(3)).hasMatch() && hex.match(args.at(4)).hasMatch()
+                             && hex.match(args.at(5)).hasMatch()
+                             // whole: no paths; files: at least one
+                             && ((args.at(6) == QLatin1String("whole") && args.size() == 7)
+                                 || (args.at(6) == QLatin1String("files") && args.size() > 7));
+    if (!record && !restoreStep) {
+        qWarning("usage");
+        return 3;
+    }
+    Git git(args.at(2));
+    if (git.gitDir() != args.at(1) || !git.runsAsRoot() || !git.untrustedReason().isEmpty()) {
+        qWarning().noquote() << (git.untrustedReason().isEmpty() ? QStringLiteral("store does not match the folder")
+                                                                  : git.untrustedReason());
+        return 3;
+    }
+    bool ok = false;
+    if (record) {
+        ok = git.recordMetadataHere(args.mid(3));
+    } else {
+        git.setLockHolder(args.at(3));
+        const QString &target = args.at(4);
+        const QString &safety = args.at(5);
+        const bool whole = args.at(6) == QLatin1String("whole");
+        const QStringList files = args.mid(7);
+        ok = step == QLatin1String("check")     ? git.checkPrivateCreationHere(target, safety, files, whole)
+             : step == QLatin1String("restore") ? git.restoreCheckoutHere(target, safety, files, whole)
+                                                : git.applyMetadataHere(target, safety, files, whole);
+    }
+    if (!ok) {
+        qWarning().noquote() << git.lastError();
+        return 1;
+    }
+    if (!git.lastWarning().isEmpty()) {
+        QTextStream(stdout) << git.lastWarning() << '\n';
+    }
+    return 0;
 }
 } // namespace
 
 int main(int argc, char *argv[])
 {
+    if (argc >= 2 && std::strcmp(argv[1], "--internal-metadata") == 0) {
+        const QCoreApplication app(argc, argv);
+        QCoreApplication::setApplicationName(QStringLiteral("restore-gui"));
+        QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
+        return internalMetadata(QCoreApplication::arguments().mid(2));
+    }
+
     // Scheduled checkpoints run from cron without a display
     bool headless = false;
     for (int i = 1; i < argc; ++i) {

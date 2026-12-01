@@ -163,6 +163,7 @@ private:
     void showFileHistory(const QString &file);
     void findFile();
     [[nodiscard]] QString formatSize(qint64 bytes) const;
+    [[nodiscard]] QString restoreWarning() const;
     [[nodiscard]] QString describeChanges(const QList<FileChange> &changes) const;
     void addRecentFolder(const QString &path);
     void showFailure(const QString &what);

@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "git.h"
@@ -70,6 +71,32 @@ void initRepo(const QString &dir)
 }
 } // namespace
 
+// Sets an environment variable for one scope, then puts back what was there (set or not)
+class EnvOverride
+{
+public:
+    EnvOverride(const char *name, const QByteArray &value)
+        : name(name), wasSet(qEnvironmentVariableIsSet(name)), previous(qgetenv(name))
+    {
+        qputenv(name, value);
+    }
+    ~EnvOverride()
+    {
+        if (wasSet) {
+            qputenv(name, previous);
+        } else {
+            qunsetenv(name);
+        }
+    }
+    EnvOverride(const EnvOverride &) = delete;
+    EnvOverride &operator=(const EnvOverride &) = delete;
+
+private:
+    const char *name;
+    bool wasSet;
+    QByteArray previous;
+};
+
 // Adds an ignore rule to a folder's checkpoint store (central or in-folder)
 void ignore(const Git &git, const QByteArray &pattern)
 {
@@ -88,6 +115,7 @@ private slots:
     {
         // Stores and lock files live in a temporary folder, for any user (including root)
         QVERIFY(roots.isValid());
+        ::umask(022); // new files would be 0644: metadata must put the real modes back
         Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
     }
 
@@ -411,7 +439,8 @@ private slots:
         QCOMPARE(readFile(dir.path() + "/sub/sibling"), QByteArray("current sibling"));
     }
 
-    // An ignored folder that can be entered but not listed (0300): the file is still found and saved
+    // An ignored folder that can be entered but not listed (0300): its file is found by exact path,
+    // saved with its permissions, restored, and the restore can be undone
     void restoreSavesFileInUnlistableFolder()
     {
         if (getuid() == 0) {
@@ -432,12 +461,21 @@ private slots:
         QFile::setPermissions(dir.path() + "/sub", QFileDevice::WriteOwner | QFileDevice::ExeOwner);
 
         QString safetyId;
-        const bool ok = git.restoreFiles(one, {"sub/out"}, &safetyId);
-        QFile::setPermissions(dir.path() + "/sub",
-                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
-        QVERIFY(ok);
+        QStringList changed;
+        const bool ok = git.restoreFiles(one, {"sub/out"}, &safetyId, &changed);
+        QVERIFY2(ok, qPrintable(git.lastError()));
         QCOMPARE(readFile(dir.path() + "/sub/out"), QByteArray("v1"));
         QCOMPARE(git.fileContent(safetyId, "sub/out"), QByteArray("mine"));
+        Checkpoint safety;
+        for (const Checkpoint &checkpoint : git.checkpoints()) {
+            if (checkpoint.id == safetyId) {
+                safety = checkpoint;
+            }
+        }
+        QVERIFY2(git.restoreFiles(safety, changed), qPrintable(git.lastError()));
+        QFile::setPermissions(dir.path() + "/sub",
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        QCOMPARE(readFile(dir.path() + "/sub/out"), QByteArray("mine"));
     }
 
     // A folder that can't be entered at all: the restore stops and changes nothing
@@ -594,6 +632,7 @@ private slots:
             return false;
         }
         qputenv("RESTORE_GUI_HELPER_TEST_ROOT", QFile::encodeName(root.path()));
+        installProgram(root);
         Git::setStoreRootsForTesting(roots.path() + "/user", root.path() + "/var-lib-restore-gui");
         Cmd::setHelperForTesting(QStringLiteral(HELPER_PATH));
         Git::setForceElevationForTesting(true);
@@ -603,6 +642,7 @@ private slots:
     {
         Git::setForceElevationForTesting(false);
         Git::setRootTrustCheckForTesting(-1);
+        Git::setLockHolderForTesting({});
         Cmd::setHelperForTesting({});
         Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
         qunsetenv("RESTORE_GUI_HELPER_TEST_ROOT");
@@ -625,9 +665,12 @@ private slots:
         return root.path() + "/var-lib-restore-gui/locks/"
                + QCryptographicHash::hash(folder.toUtf8(), QCryptographicHash::Sha1).toHex().left(16) + ".lock";
     }
+    // The helper runs the installed program (as root) to record and apply permissions:
+    // in tests, a copy of the program just built
     static void installProgram(const QTemporaryDir &root)
     {
-        writeFile(root.path() + "/restore-gui", "#!/bin/sh\n");
+        QFile::remove(root.path() + "/restore-gui");
+        QVERIFY(QFile::copy(RESTORE_GUI_BINARY, root.path() + "/restore-gui"));
         QFile::setPermissions(root.path() + "/restore-gui",
                               QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner
                                   | QFileDevice::ReadOther | QFileDevice::ExeOther);
@@ -685,6 +728,7 @@ private slots:
         QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
         const QString cron = root.path() + "/cron.d/restore-gui";
         QString error;
+        QFile::remove(root.path() + "/restore-gui");
         QVERIFY(!Schedule::set(folder, git.gitDir(), true, Schedule::Frequency::Daily, &error));
         QVERIFY(error.contains("not installed"));
 
@@ -1028,7 +1072,7 @@ private slots:
         QVERIFY(!QFile::exists(parent.path() + "/deep"));
         QVERIFY(::chmod(QFile::encodeName(parent.path()).constData(), 0700) == 0);
         Git again(folder);
-        QVERIFY(again.restoreFolder(one));
+        QVERIFY2(again.restoreFolder(one), qPrintable(again.lastError()));
         QCOMPARE(readFile(folder + "/a.txt"), QByteArray("v1"));
     }
 
@@ -1358,6 +1402,1234 @@ private slots:
         QVERIFY(retry.waitForFinished(30000));
         QCOMPARE(retry.exitCode(), 0);
         QVERIFY(!QFile::exists(cron));
+    }
+
+    // ---- CODE_REVIEW item 5: permissions survive a restore ----
+
+    static void setMode(const QString &path, mode_t mode)
+    {
+        QVERIFY(::chmod(QFile::encodeName(path).constData(), mode) == 0);
+    }
+
+    void deletedPrivateFileComesBackPrivate_data()
+    {
+        QTest::addColumn<bool>("wholeFolder");
+        QTest::addColumn<bool>("system");
+        QTest::newRow("files") << false << false;
+        QTest::newRow("folder") << true << false;
+        QTest::newRow("files, system folder") << false << true;
+        QTest::newRow("folder, system folder") << true << true;
+    }
+    void deletedPrivateFileComesBackPrivate()
+    {
+        QFETCH(bool, wholeFolder);
+        QFETCH(bool, system);
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (system && !useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/secret", "key");
+        setMode(dir.path() + "/secret", 0600);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QFile::remove(dir.path() + "/secret");
+        QCOMPARE(git.createCheckpoint("deleted"), Git::Result::Created);
+
+        QVERIFY(wholeFolder ? git.restoreFolder(one) : git.restoreFiles(one, {"secret"}));
+        QCOMPARE(readFile(dir.path() + "/secret"), QByteArray("key"));
+        QCOMPARE(modeOf(dir.path() + "/secret"), mode_t(0600));
+    }
+
+    void modifiedFileGetsCheckpointModeBack()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/secret", "key");
+        setMode(dir.path() + "/secret", 0600);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        setMode(dir.path() + "/secret", 0644);
+        writeFile(dir.path() + "/secret", "changed");
+
+        QString safetyId;
+        QStringList changed;
+        QVERIFY(git.restoreFiles(one, {"secret"}, &safetyId, &changed));
+        QCOMPARE(modeOf(dir.path() + "/secret"), mode_t(0600));
+
+        // Undo brings back what was there before the restore, mode included
+        Checkpoint safety;
+        for (const Checkpoint &checkpoint : git.checkpoints()) {
+            if (checkpoint.id == safetyId) {
+                safety = checkpoint;
+            }
+        }
+        QVERIFY(git.restoreFiles(safety, changed));
+        QCOMPARE(readFile(dir.path() + "/secret"), QByteArray("changed"));
+        QCOMPARE(modeOf(dir.path() + "/secret"), mode_t(0644));
+    }
+
+    void deletedFolderComesBackWithItsModes()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("private"));
+        writeFile(dir.path() + "/private/run.sh", "#!/bin/sh\n");
+        setMode(dir.path() + "/private/run.sh", 0750);
+        setMode(dir.path() + "/private", 0700);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QDir(dir.path() + "/private").removeRecursively());
+        QCOMPARE(git.createCheckpoint("deleted"), Git::Result::Created);
+
+        QVERIFY(git.restoreFolder(one));
+        QCOMPARE(modeOf(dir.path() + "/private"), mode_t(0700));
+        QCOMPARE(modeOf(dir.path() + "/private/run.sh"), mode_t(0750));
+    }
+
+    // Checkpoints from before metadata was recorded: be cautious instead of exposing files
+    void checkpointWithoutMetadataIsRestoredCautiously()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("private"));
+        setMode(dir.path() + "/private", 0700);
+        writeFile(dir.path() + "/private/new", "was deleted");
+        writeFile(dir.path() + "/kept", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QFile::remove(dir.path() + "/private/new");
+        writeFile(dir.path() + "/kept", "v2");
+        setMode(dir.path() + "/kept", 0600);
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "update-ref", "-d", "refs/notes/restore-gui-meta"});
+
+        QVERIFY(git.restoreFiles(one, {"kept", "private/new"}));
+        QCOMPARE(readFile(dir.path() + "/kept"), QByteArray("v1"));
+        QCOMPARE(modeOf(dir.path() + "/kept"), mode_t(0600));        // what it had before the restore
+        QCOMPARE(modeOf(dir.path() + "/private/new") & 077, mode_t(0)); // its folder lets nobody else in
+    }
+
+    // The helper takes no permissions from its caller: only which checkpoint and paths
+    void helperMetadataOperationsRefuseBadArguments_data()
+    {
+        QTest::addColumn<QStringList>("args");
+        QTest::newRow("records on the command line") << QStringList {"apply-metadata", "STORE", "FOLDER", "600 0 0 f a.txt"};
+        QTest::newRow("revision expression") << QStringList {"apply-metadata", "STORE", "FOLDER", "HEAD", "HEAD", "whole", "--"};
+        QTest::newRow("bad scope") << QStringList {"apply-metadata", "STORE", "FOLDER", "HEX", "HEX", "everything", "--"};
+        QTest::newRow("no separator") << QStringList {"apply-metadata", "STORE", "FOLDER", "HEX", "HEX", "files", "a.txt"};
+        QTest::newRow("path outside") << QStringList {"apply-metadata", "STORE", "FOLDER", "HEX", "HEX", "files", "--", "../x"};
+        QTest::newRow("record outside") << QStringList {"record-metadata", "STORE", "FOLDER", "--", "../x"};
+        QTest::newRow("record without separator") << QStringList {"record-metadata", "STORE", "FOLDER", "a.txt"};
+        QTest::newRow("writing notes directly") << QStringList {"git", "STORE", "FOLDER", "notes", "--ref=restore-gui-meta",
+                                                                "add", "-f", "-C", "HEX", "HEX"};
+        QTest::newRow("hash-object") << QStringList {"git", "STORE", "FOLDER", "hash-object", "-w", "--stdin"};
+    }
+    void helperMetadataOperationsRefuseBadArguments()
+    {
+        QFETCH(QStringList, args);
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString head = git.checkpoints().first().id;
+        for (QString &arg : args) {
+            arg.replace("STORE", git.gitDir()).replace("FOLDER", git.folder()).replace("HEX", head);
+        }
+        QCOMPARE(Cmd::runHelper(args).exitCode, 3);
+    }
+
+    // A restored symlink keeps pointing where it did; whatever it points to is never changed
+    void restoredSymlinkTargetIsNeverChanged()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        QTemporaryDir outside;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(outside.path() + "/x", "outside");
+        QVERIFY(QFile::link(outside.path() + "/x", dir.path() + "/leaf"));
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QFile::remove(dir.path() + "/leaf");
+        setMode(outside.path() + "/x", 0640);
+        QCOMPARE(git.createCheckpoint("deleted"), Git::Result::Created);
+        QVERIFY(git.restoreFolder(one));
+        QVERIFY(QFileInfo(dir.path() + "/leaf").isSymLink());
+        QCOMPARE(modeOf(outside.path() + "/x"), mode_t(0640));
+    }
+
+    // A change of permissions alone is a checkpoint, and Undo brings it back
+    void permissionChangeAloneIsKept()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "same bytes");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        setMode(dir.path() + "/a.txt", 0600);
+        QCOMPARE(git.createCheckpoint("private now"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("again"), Git::Result::NothingToSave);
+
+        QString safetyId;
+        QStringList changed;
+        QVERIFY(git.restoreFiles(one, {"a.txt"}, &safetyId, &changed));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0644));
+        Checkpoint safety;
+        for (const Checkpoint &checkpoint : git.checkpoints()) {
+            if (checkpoint.id == safetyId) {
+                safety = checkpoint;
+            }
+        }
+        QVERIFY(git.restoreFiles(safety, changed));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0600));
+    }
+
+    // If applying permissions is interrupted, restored files are left private, never exposed
+    void interruptedRestoreLeavesFilesPrivate()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/public.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QFile::remove(dir.path() + "/public.txt");
+        QCOMPARE(git.createCheckpoint("deleted"), Git::Result::Created);
+        Git::setFailMetadataForTesting(true);
+        const bool ok = git.restoreFiles(one, {"public.txt"});
+        Git::setFailMetadataForTesting(false);
+        QVERIFY(!ok);
+        QCOMPARE(modeOf(dir.path() + "/public.txt") & 077, mode_t(0));
+    }
+
+    // The folder itself, folders the restore turns back into folders, and existing folders on a
+    // whole-folder restore get their recorded modes
+    void folderModesAreRestored()
+    {
+        QTemporaryDir parent;
+        const QString folder = parent.path() + "/protected";
+        QVERIFY(QDir().mkpath(folder + "/d"));
+        writeFile(folder + "/d/x", "x");
+        writeFile(folder + "/keep", "k");
+        setMode(folder + "/d", 0750);
+        setMode(folder, 0710);
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+
+        setMode(folder + "/d", 0755); // an existing folder whose mode changed
+        QVERIFY(git.restoreFolder(one));
+        QCOMPARE(modeOf(folder + "/d"), mode_t(0750));
+
+        QVERIFY(QDir(folder + "/d").removeRecursively()); // a file where the folder was
+        writeFile(folder + "/d", "now a file");
+        QCOMPARE(git.createCheckpoint("file"), Git::Result::Created);
+        QVERIFY(git.restoreFiles(one, {"d/x"}));
+        QCOMPARE(modeOf(folder + "/d"), mode_t(0750));
+
+        QVERIFY(QDir(folder).removeRecursively()); // the whole folder deleted
+        QVERIFY(git.restoreFolder(one));
+        QCOMPARE(modeOf(folder), mode_t(0710));
+    }
+
+    // A checkpoint of selected files records the other files' metadata from the previous one
+    void selectedFileCheckpointKeepsOthersMetadata()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a", "a1");
+        writeFile(dir.path() + "/b", "b1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        writeFile(dir.path() + "/a", "a2");
+        setMode(dir.path() + "/b", 0600); // not part of the next checkpoint
+        QCOMPARE(git.createCheckpoint("only a", Checkpoint::Kind::Manual, {"a"}), Git::Result::Created);
+        const Checkpoint onlyA = git.checkpoints().first();
+        QVERIFY(git.restoreFiles(onlyA, {"b"}));
+        QCOMPARE(modeOf(dir.path() + "/b"), mode_t(0644)); // what "only a" really contains for b
+    }
+
+    // Damaged recorded metadata stops a restore before anything changes
+    void damagedMetadataStopsRestore()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/a.txt", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "add", "-f", "-m",
+                            "garbage", one.id});
+        QVERIFY(!git.restoreFiles(one, {"a.txt"}));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+    }
+
+    // ---- item 5, third round ----
+
+    // Older checkpoints without metadata work whatever language git speaks
+    void checkpointWithoutMetadataInGerman()
+    {
+        qputenv("LC_ALL", "de_DE.UTF-8");
+        qputenv("LANGUAGE", "de");
+        checkpointWithoutMetadataIsRestoredCautiously();
+        qunsetenv("LC_ALL");
+        qunsetenv("LANGUAGE");
+    }
+
+    // If saving permissions fails, the next checkpoint saves them even when nothing else changed
+    void failedPermissionRecordIsRetried()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        Git::setFailRecordForTesting(true);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        Git::setFailRecordForTesting(false);
+        QVERIFY(!git.lastError().isEmpty()); // reported
+        QCOMPARE(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "list", "HEAD"}),
+                 QByteArray());
+        QCOMPARE(git.createCheckpoint("again"), Git::Result::Created);
+        QVERIFY(!runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "list", "HEAD"})
+                     .isEmpty());
+    }
+
+    // A clean latest checkpoint from an older version: the restore first records the live permissions,
+    // so Undo brings them back
+    void undoAfterLegacyCheckpointKeepsModes()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/a.txt", "v2");
+        setMode(dir.path() + "/a.txt", 0600);
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "update-ref", "-d", "refs/notes/restore-gui-meta"});
+
+        QString safetyId;
+        QVERIFY(git.restoreFolder(one, &safetyId));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v1"));
+        Checkpoint safety;
+        for (const Checkpoint &checkpoint : git.checkpoints()) {
+            if (checkpoint.id == safetyId) {
+                safety = checkpoint;
+            }
+        }
+        QVERIFY(git.restoreFolder(safety));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0600));
+    }
+
+    // Permission-only changes are listed, so they can be saved and restored like any other change
+    void permissionChangesAreListed()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "same");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        setMode(dir.path() + "/a.txt", 0600);
+        const QList<FileChange> unsaved = git.unsavedChanges();
+        QCOMPARE(unsaved.size(), 1);
+        QVERIFY(unsaved.first().permissionsOnly);
+        QCOMPARE(git.createCheckpoint("private"), Git::Result::Created);
+        QVERIFY(git.unsavedChanges().isEmpty());
+        const QList<FileChange> sinceOne = git.changesSince(one.id);
+        QCOMPARE(sinceOne.size(), 1);
+        QVERIFY(sinceOne.first().permissionsOnly);
+        QVERIFY(git.restoreFiles(one, {"a.txt"}));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0644));
+    }
+
+    // A deleted folder recreated by an interrupted restore stays private
+    void interruptedFolderRecreationStaysPrivate()
+    {
+        QTemporaryDir parent;
+        const QString folder = parent.path() + "/protected";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/a.txt", "v1");
+        setMode(folder, 0755);
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QDir(folder).removeRecursively());
+        Git::setFailMetadataForTesting(true);
+        const bool ok = git.restoreFolder(one);
+        Git::setFailMetadataForTesting(false);
+        QVERIFY(!ok);
+        QCOMPARE(modeOf(folder), mode_t(0700));
+        QCOMPARE(modeOf(folder + "/a.txt") & 077, mode_t(0));
+    }
+
+    // The helper's permission operations belong to a checkpoint or restore the caller is doing now
+    void helperMetadataNeedsTheRestoreInProgress()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        setMode(dir.path() + "/a.txt", 0755);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString one = git.checkpoints().first().id;
+        writeFile(dir.path() + "/a.txt", "v2");
+        setMode(dir.path() + "/a.txt", 0644);
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        const QString two = git.checkpoints().first().id;
+        const QStringList apply {"apply-metadata", git.gitDir(), git.folder(), one, two, "files", "--", "a.txt"};
+
+        QCOMPARE(Cmd::runHelper(apply).exitCode, 3); // not locked by the caller
+        QCOMPARE(Cmd::runHelper({"lock", git.gitDir(), git.folder()}).exitCode, 0);
+        QVERIFY(Cmd::runHelper({"record-metadata", git.gitDir(), git.folder(), "--"}).exitCode != 0); // note exists
+        QVERIFY(Cmd::runHelper({"apply-metadata", git.gitDir(), git.folder(), one, one, "files", "--", "a.txt"})
+                    .exitCode
+                != 0); // "safety" isn't the latest checkpoint
+        // one's 0755 belongs to one's contents ("v1"); the file now holds "v2": refused, left as it is
+        QVERIFY(Cmd::runHelper(apply).exitCode != 0);
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0644));
+        QCOMPARE(Cmd::runHelper({"unlock", git.gitDir(), git.folder()}).exitCode, 0);
+    }
+
+    // ---- item 5, eighth round ----
+
+    // The empty folder git needs for a deleted folder belongs to the central store, never sits next
+    // to a store: deleting an old in-folder store leaves the user's own ".git.empty" alone
+    void deletingCheckpointsKeepsUserFolders()
+    {
+        QTemporaryDir dir;
+        initRepo(dir.path());
+        QVERIFY(QDir().mkpath(dir.path() + "/.git.empty"));
+        writeFile(dir.path() + "/.git.empty/my-document", "mine");
+        Git git(dir.path());
+        QCOMPARE(git.storage(), Git::Storage::InFolder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY(git.deleteAllCheckpoints());
+        QVERIFY(!QFileInfo::exists(dir.path() + "/.git"));
+        QCOMPARE(readFile(dir.path() + "/.git.empty/my-document"), QByteArray("mine"));
+
+        // A deleted folder with central checkpoints: read with the store root's empty folder
+        QTemporaryDir parent;
+        const QString folder = parent.path() + "/gone";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/a.txt", "v1");
+        Git central(folder);
+        QCOMPARE(central.storage(), Git::Storage::Central);
+        QCOMPARE(central.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY(QDir(folder).removeRecursively());
+        QCOMPARE(central.checkpoints().size(), 1);
+        const QString empty = QFileInfo(central.gitDir()).absolutePath() + "/empty";
+        QVERIFY(QFileInfo(empty).isDir());
+        QVERIFY(!QFileInfo::exists(central.gitDir() + ".empty"));
+        QVERIFY(central.deleteAllCheckpoints());
+        QVERIFY(QFileInfo(empty).isDir() && QDir(empty).isEmpty());
+    }
+
+    // Rules for how files are stored (.gitattributes) decide what git writes: a restore that would
+    // change them is refused before anything changes; restoring other files is fine
+    void restoreChangingGitattributesIsRefused()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/.gitattributes", "*.txt text eol=crlf\n");
+        writeFile(dir.path() + "/a.txt", "one\n");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QFile::remove(dir.path() + "/.gitattributes");
+        writeFile(dir.path() + "/a.txt", "two\n");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        const qsizetype count = git.checkpoints().size();
+
+        QVERIFY(!git.restoreFolder(one));
+        QVERIFY(git.lastError().contains(".gitattributes"));
+        QVERIFY(!git.restoreFiles(one, {".gitattributes", "a.txt"}));
+        QVERIFY(git.lastError().contains(".gitattributes"));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("two\n"));
+        QVERIFY(!QFileInfo::exists(dir.path() + "/.gitattributes"));
+        QCOMPARE(git.checkpoints().size(), count);
+
+        // Without the rules: written as stored, under the rules in place now
+        QVERIFY(git.restoreFiles(one, {"a.txt"}));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("one\n"));
+        QVERIFY(!QFileInfo::exists(dir.path() + "/.gitattributes"));
+    }
+
+    // The check, the restore itself and applying permissions are one restore: for the same lock
+    // holder, in that order, each once
+    void restoreStepsBelongToOneLockHolder()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        setMode(dir.path() + "/a.txt", 0640);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString one = git.checkpoints().first().id;
+        writeFile(dir.path() + "/a.txt", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        const QString two = git.checkpoints().first().id;
+        const QStringList files {"a.txt"};
+
+        QVERIFY(!git.checkPrivateCreationHere(one, two, files, false)); // the folder isn't locked
+        Git::setLockHolderForTesting("100:1");
+        QVERIFY(!git.checkPrivateCreationHere(one, one, files, false)); // "safety" isn't the latest
+        QVERIFY(git.checkPrivateCreationHere(one, two, files, false));
+        // Interrupted: the holder went away. A later one can't do the restore or apply permissions,
+        // and the first one can't come back to it either: the plan is gone
+        Git::setLockHolderForTesting("200:2");
+        QVERIFY(!git.restoreCheckoutHere(one, two, files, false));
+        QVERIFY(!git.applyMetadataHere(one, two, files, false));
+        Git::setLockHolderForTesting("100:1");
+        QVERIFY(!git.restoreCheckoutHere(one, two, files, false));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+        // Permissions only after the restore; the restore only with the checked selection
+        QVERIFY(git.checkPrivateCreationHere(one, two, files, false));
+        QVERIFY(!git.applyMetadataHere(one, two, files, false));
+        QVERIFY(git.checkPrivateCreationHere(one, two, files, false));
+        QVERIFY(!git.restoreCheckoutHere(one, two, {"a.txt", "b.txt"}, false));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+
+        QVERIFY(git.checkPrivateCreationHere(one, two, files, false));
+        QVERIFY(git.restoreCheckoutHere(one, two, files, false));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v1"));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0600)); // private until its permissions are applied
+        Git::setLockHolderForTesting("200:2");
+        QVERIFY(!git.applyMetadataHere(one, two, files, false)); // another holder: refused, plan dropped
+        Git::setLockHolderForTesting("100:1");
+        QVERIFY(!git.applyMetadataHere(one, two, files, false));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0600));
+
+        QVERIFY(git.checkPrivateCreationHere(one, two, files, false));
+        QVERIFY(git.restoreCheckoutHere(one, two, files, false));
+        QVERIFY(git.applyMetadataHere(one, two, files, false));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0640));
+        QVERIFY(!git.applyMetadataHere(one, two, files, false)); // once
+        Git::setLockHolderForTesting({});
+    }
+
+    // ---- item 5, ninth round ----
+
+    // A file git leaves in place (clean under conversion rules that did not change) gets its
+    // recorded permissions: its bytes are checked before anything is written
+    void unchangedConvertedFileGetsItsPermissions()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/.gitattributes", "p text eol=crlf\n");
+        writeFile(dir.path() + "/p", "line\n"); // LF on disk, although git would write CRLF
+        setMode(dir.path() + "/p", 0644);
+        writeFile(dir.path() + "/sibling", "first");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        setMode(dir.path() + "/p", 0600);
+        writeFile(dir.path() + "/sibling", "second");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+
+        QVERIFY2(git.restoreFolder(one), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/p"), QByteArray("line\n"));
+        QCOMPARE(modeOf(dir.path() + "/p"), mode_t(0644));
+        QCOMPARE(readFile(dir.path() + "/sibling"), QByteArray("first"));
+    }
+
+    // A deleted folder whose checkpoint has rules for storing files: refused before the folder is
+    // made again or anything is saved
+    void deletedFolderWithRulesStaysDeleted()
+    {
+        QTemporaryDir parent;
+        const QString folder = parent.path() + "/protected";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/.gitattributes", "*.txt text\n");
+        writeFile(folder + "/a.txt", "v1\n");
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QDir(folder).removeRecursively());
+        const qsizetype count = git.checkpoints().size();
+        QVERIFY(!git.restoreFolder(one));
+        QVERIFY(git.lastError().contains(".gitattributes"));
+        QVERIFY(!QFileInfo::exists(folder));
+        QCOMPARE(git.checkpoints().size(), count);
+    }
+
+    // The scope is one thing: the whole folder names no paths, files name at least one
+    void restoreScopeMustMatchPaths()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString one = git.checkpoints().first().id;
+        writeFile(dir.path() + "/a.txt", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        const QString two = git.checkpoints().first().id;
+        Git::setLockHolderForTesting("100:1");
+        QVERIFY(!git.checkPrivateCreationHere(one, two, {"a.txt"}, true));
+        QVERIFY(!git.checkPrivateCreationHere(one, two, {}, false));
+        QVERIFY(git.checkPrivateCreationHere(one, two, {"a.txt"}, false));
+        QVERIFY(!git.restoreCheckoutHere(one, two, {"a.txt"}, true));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+        Git::setLockHolderForTesting({});
+    }
+
+    // Permissions go only to the objects the restore made: a folder swapped after the restore
+    // keeps its private mode
+    void applyNeedsTheObjectsTheRestoreMade()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/sub"));
+        setMode(dir.path() + "/sub", 0755);
+        writeFile(dir.path() + "/sub/x", "x");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString one = git.checkpoints().first().id;
+        QVERIFY(QDir(dir.path() + "/sub").removeRecursively());
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        const QString two = git.checkpoints().first().id;
+
+        Git::setLockHolderForTesting("100:1");
+        QVERIFY(git.checkPrivateCreationHere(one, two, {"sub/x"}, false));
+        QVERIFY(git.restoreCheckoutHere(one, two, {"sub/x"}, false));
+        QCOMPARE(modeOf(dir.path() + "/sub"), mode_t(0700));
+        QVERIFY(QDir().rename(dir.path() + "/sub", dir.path() + "/made"));
+        QVERIFY(::mkdir(QFile::encodeName(dir.path() + "/sub").constData(), 0700) == 0);
+        QVERIFY(QFile::rename(dir.path() + "/made/x", dir.path() + "/sub/x"));
+        QVERIFY(!git.applyMetadataHere(one, two, {"sub/x"}, false));
+        QVERIFY(git.lastError().contains("sub"));
+        QCOMPARE(modeOf(dir.path() + "/sub"), mode_t(0700));
+        Git::setLockHolderForTesting({});
+    }
+
+    // Each holding of the lock is its own: a check made under one can't be carried on under the next
+    void restoreStepsNeedTheSameHoldingOfTheLock()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        setMode(dir.path() + "/a.txt", 0640);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString one = git.checkpoints().first().id;
+        writeFile(dir.path() + "/a.txt", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        const QString two = git.checkpoints().first().id;
+        const QStringList files {"a.txt"};
+
+        QVERIFY(git.lockStore());
+        QVERIFY(git.checkPrivateCreationHere(one, two, files, false));
+        git.unlockStore();
+        QVERIFY(git.lockStore());
+        QVERIFY(!git.restoreCheckoutHere(one, two, files, false));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+        QVERIFY(git.checkPrivateCreationHere(one, two, files, false));
+        QVERIFY(git.restoreCheckoutHere(one, two, files, false));
+        QVERIFY(git.lockStore()); // nested: still the same holding
+        QVERIFY(git.applyMetadataHere(one, two, files, false));
+        git.unlockStore();
+        git.unlockStore();
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v1"));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0640));
+    }
+
+    // ---- item 5, tenth round ----
+
+    // Hard links: a file with other names can't get permissions of its own, so the restore is
+    // refused (selected or whole) and nothing changes
+    void hardLinkedFilesAreNotWidened()
+    {
+        QTemporaryDir dir;
+        const QString a = dir.path() + "/a";
+        const QString b = dir.path() + "/b";
+        writeFile(a, "same");
+        setMode(a, 0644);
+        writeFile(b, "same");
+        setMode(b, 0600);
+        writeFile(dir.path() + "/c", "first");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QFile::remove(a));
+        QCOMPARE(::link(QFile::encodeName(b).constData(), QFile::encodeName(a).constData()), 0);
+        writeFile(dir.path() + "/c", "second");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+
+        QVERIFY(!git.restoreFiles(one, {"a"}));
+        QVERIFY(git.lastError().contains("hard links"));
+        QCOMPARE(modeOf(a), mode_t(0600));
+        QCOMPARE(modeOf(b), mode_t(0600));
+        QVERIFY(!git.restoreFolder(one));
+        QVERIFY(git.lastError().contains("hard links"));
+        QCOMPARE(modeOf(a), mode_t(0600));
+        QCOMPARE(modeOf(b), mode_t(0600));
+        QCOMPARE(readFile(dir.path() + "/c"), QByteArray("second"));
+        struct stat sa {};
+        struct stat sb {};
+        QVERIFY(::stat(QFile::encodeName(a).constData(), &sa) == 0 && ::stat(QFile::encodeName(b).constData(), &sb) == 0);
+        QCOMPARE(sa.st_ino, sb.st_ino); // still one file
+    }
+
+    // An old in-folder repository with SHA-256 object ids: contents are checked in that format
+    void sha256RepositoryRestoresPermissions()
+    {
+        // Only this repository's settings: a personal core.autocrlf would hide raw blob checks
+        const EnvOverride global("GIT_CONFIG_GLOBAL", "/dev/null");
+        const EnvOverride system("GIT_CONFIG_NOSYSTEM", "1");
+        QTemporaryDir dir;
+        runGit(dir.path(), {"init", "-q", "--object-format=sha256"});
+        if (runGit(dir.path(), {"rev-parse", "--show-object-format"}).trimmed() != "sha256") {
+            QSKIP("this git has no SHA-256 repositories");
+        }
+        runGit(dir.path(), {"config", "core.autocrlf", "false"});
+        writeFile(dir.path() + "/a.txt", "v1");
+        setMode(dir.path() + "/a.txt", 0644);
+        Git git(dir.path());
+        QCOMPARE(git.storage(), Git::Storage::InFolder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/a.txt", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        QVERIFY2(git.restoreFiles(one, {"a.txt"}), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v1"));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0644));
+    }
+
+    // New stores use SHA-1 ids whatever the personal default is
+    void newStoresUseSha1()
+    {
+        QTemporaryDir config;
+        writeFile(config.path() + "/gitconfig", "[init]\n\tdefaultObjectFormat = sha256\n");
+        const EnvOverride global("GIT_CONFIG_GLOBAL", QFile::encodeName(config.path() + "/gitconfig"));
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.storage(), Git::Storage::Central);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "rev-parse", "--show-object-format"}).trimmed(),
+                 QByteArray("sha1"));
+    }
+
+    // ---- item 5, eleventh round ----
+
+    // A store that writes symlinks as plain files (core.symlinks=false): a restore that would
+    // create a link is refused before anything changes; other files can still be restored
+    void storeWithoutSymlinksRefusesLinks_data()
+    {
+        QTest::addColumn<bool>("wholeFolder");
+        QTest::newRow("whole folder") << true;
+        QTest::newRow("files") << false;
+    }
+    void storeWithoutSymlinksRefusesLinks()
+    {
+        QFETCH(bool, wholeFolder);
+        QTemporaryDir dir;
+        initRepo(dir.path());
+        runGit(dir.path(), {"config", "core.symlinks", "false"});
+        writeFile(dir.path() + "/doc", "first");
+        const QByteArray shortcut = QFile::encodeName(dir.path() + "/shortcut");
+        QCOMPARE(::symlink("doc", shortcut.constData()), 0);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QFile::remove(dir.path() + "/shortcut"));
+        writeFile(dir.path() + "/doc", "second");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+
+        QVERIFY(wholeFolder ? !git.restoreFolder(one) : !git.restoreFiles(one, {"shortcut", "doc"}));
+        QVERIFY(git.lastError().contains("shortcut"));
+        QCOMPARE(readFile(dir.path() + "/doc"), QByteArray("second"));
+        struct stat st {};
+        QVERIFY(::lstat(shortcut.constData(), &st) != 0);
+
+        QVERIFY2(git.restoreFiles(one, {"doc"}), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/doc"), QByteArray("first"));
+    }
+
+    // Through the helper: the steps of one restore need the caller's same lock, not a later one,
+    // and git's restore can't be run on its own
+    void helperRestoreStepsNeedTheSameLock()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        setMode(dir.path() + "/a.txt", 0640);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString one = git.checkpoints().first().id;
+        writeFile(dir.path() + "/a.txt", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        const QString two = git.checkpoints().first().id;
+        const QStringList step {git.gitDir(), git.folder(), one, two, "files", "--", "a.txt"};
+        auto run = [&](const QString &operation) { return Cmd::runHelper(QStringList {operation} + step).exitCode; };
+
+        QCOMPARE(run("check-restore"), 3); // not locked by the caller
+        // the scope and the paths must agree, before anything else
+        QCOMPARE(Cmd::runHelper({"check-restore", git.gitDir(), git.folder(), one, two, "whole", "--", "a.txt"}).exitCode,
+                 3);
+        QCOMPARE(Cmd::runHelper({"restore", git.gitDir(), git.folder(), one, two, "whole", "--", "a.txt"}).exitCode, 3);
+        QCOMPARE(Cmd::runHelper({"restore", git.gitDir(), git.folder(), one, two, "files", "--"}).exitCode, 3);
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+        QCOMPARE(Cmd::runHelper({"lock", git.gitDir(), git.folder()}).exitCode, 0);
+        QCOMPARE(run("check-restore"), 0);
+        QCOMPARE(Cmd::runHelper({"unlock", git.gitDir(), git.folder()}).exitCode, 0);
+        QCOMPARE(Cmd::runHelper({"lock", git.gitDir(), git.folder()}).exitCode, 0); // a new holder
+        QVERIFY(run("restore") != 0);
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+        QCOMPARE(Cmd::runHelper({"git", git.gitDir(), git.folder(), "restore", "--source=" + one, "--staged",
+                                 "--worktree", "--", "a.txt"})
+                     .exitCode,
+                 3);
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+
+        QCOMPARE(run("check-restore"), 0);
+        QCOMPARE(run("restore"), 0);
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v1"));
+        QCOMPARE(run("apply-metadata"), 0);
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0640));
+        QVERIFY(run("apply-metadata") != 0); // once
+        QCOMPARE(Cmd::runHelper({"unlock", git.gitDir(), git.folder()}).exitCode, 0);
+    }
+
+    // ---- item 5, fourth round ----
+
+    // A folder whose default ACL decides the access of new files: nothing is created there by a restore
+    void defaultAclFolderRefusesRestore()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/secret", "key");
+        setMode(dir.path() + "/secret", 0600);
+        writeFile(dir.path() + "/public", "hello");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QFile::remove(dir.path() + "/secret");
+        QFile::remove(dir.path() + "/public");
+        QCOMPARE(git.createCheckpoint("deleted"), Git::Result::Created);
+        // default ACL u::rw g::r o::r (raw xattr: setfacl may not be installed)
+        const QByteArray acl = QByteArray::fromHex("0200000001000600ffffffff04000400ffffffff20000400ffffffff");
+        if (::setxattr(QFile::encodeName(dir.path()).constData(), "system.posix_acl_default", acl.constData(),
+                       size_t(acl.size()), 0)
+            != 0) {
+            QSKIP("this file system has no POSIX ACLs");
+        }
+        QVERIFY(!git.restoreFiles(one, {"secret"}));
+        QVERIFY(git.lastError().contains("secret"));
+        QVERIFY(!QFile::exists(dir.path() + "/secret"));
+        QVERIFY(!git.restoreFiles(one, {"public"})); // the ACL could grant write access too
+        QVERIFY(!QFile::exists(dir.path() + "/public"));
+    }
+
+    // Set-user-ID bits on a file can't be restored safely: the restore is refused before anything changes
+    void specialBitsRefuseRestore()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/tool", "#!/bin/sh\n");
+        setMode(dir.path() + "/tool", 04755);
+        if (modeOf(dir.path() + "/tool") != mode_t(04755)) {
+            QSKIP("set-user-ID bits can't be set here");
+        }
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QFile::remove(dir.path() + "/tool");
+        QCOMPARE(git.createCheckpoint("deleted"), Git::Result::Created);
+        QVERIFY(!git.restoreFiles(one, {"tool"}));
+        QVERIFY(git.lastError().contains("tool"));
+        QVERIFY(!QFile::exists(dir.path() + "/tool"));
+    }
+
+    // A group the user belongs to is restored, with its access
+    void groupIsRestored()
+    {
+        gid_t groups[64];
+        const int count = ::getgroups(64, groups);
+        gid_t other = getgid();
+        for (int i = 0; i < count; ++i) {
+            if (groups[i] != getgid()) {
+                other = groups[i];
+            }
+        }
+        if (other == getgid()) {
+            QSKIP("this account has only one group");
+        }
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/shared", "for the team");
+        QVERIFY(::chown(QFile::encodeName(dir.path() + "/shared").constData(), uid_t(-1), other) == 0);
+        setMode(dir.path() + "/shared", 0640);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QFile::remove(dir.path() + "/shared");
+        QCOMPARE(git.createCheckpoint("deleted"), Git::Result::Created);
+        QVERIFY(git.restoreFiles(one, {"shared"}));
+        struct stat st {};
+        QVERIFY(::stat(QFile::encodeName(dir.path() + "/shared").constData(), &st) == 0);
+        QCOMPARE(st.st_gid, other);
+        QCOMPARE(st.st_mode & 0777, mode_t(0640));
+        QVERIFY(git.lastWarning().isEmpty());
+    }
+
+    // A checkpoint without metadata over a 0640 file with other contents: the 0640 stays
+    void legacyRestoreKeepsOrdinaryBits()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "update-ref", "-d", "refs/notes/restore-gui-meta"});
+        writeFile(dir.path() + "/a.txt", "v2");
+        setMode(dir.path() + "/a.txt", 0640);
+        QVERIFY(git.restoreFiles(one, {"a.txt"}));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v1"));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0640));
+    }
+
+    // A change to the protected folder's own permissions is a change: saved and restorable
+    void folderPermissionChangeIsListed()
+    {
+        QTemporaryDir parent;
+        const QString folder = parent.path() + "/protected";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/a.txt", "v1");
+        setMode(folder, 0700);
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        setMode(folder, 0750);
+        const QList<FileChange> unsaved = git.unsavedChanges();
+        QCOMPARE(unsaved.size(), 1);
+        QVERIFY(unsaved.first().folder);
+        QCOMPARE(git.createCheckpoint("shared folder"), Git::Result::Created);
+        QVERIFY(git.restoreFolder(one));
+        QCOMPARE(modeOf(folder), mode_t(0700));
+    }
+
+    // Recorded metadata that contradicts the checkpoint (wrong types) stops a restore before it starts
+    void contradictoryMetadataStopsRestore()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/a.txt", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        const QByteArray ids = QByteArray::number(getuid()) + ' ' + QByteArray::number(getgid());
+        QProcess hash;
+        hash.start("git", {"--git-dir=" + git.gitDir(), "hash-object", "-w", "--stdin"});
+        // "." recorded as a file and a.txt as a folder
+        hash.write(QByteArray("644 " + ids + " f ") + '.' + '\0' + "644 " + ids + " d a.txt" + '\0');
+        hash.closeWriteChannel();
+        QVERIFY(hash.waitForFinished());
+        const QString blob = QString::fromLatin1(hash.readAllStandardOutput().trimmed());
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "add", "-f", "-C", blob, one.id});
+        QVERIFY(!git.restoreFiles(one, {"a.txt"}));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+    }
+
+    // A scheduled checkpoint whose permissions couldn't be saved reports it (cron mails the output)
+    void scheduledRunReportsMetadataProblem()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path()); // the job's store exists (as a scheduled run as root requires)
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        writeFile(dir.path() + "/a.txt", "v2");
+        QString message;
+        Git::setFailRecordForTesting(true);
+        const Git::Result result = Git::autoCheckpoint(dir.path(), git.gitDir(), &message);
+        Git::setFailRecordForTesting(false);
+        QCOMPARE(result, Git::Result::Created);
+        QVERIFY(!message.isEmpty());
+    }
+
+    // ---- item 5, fifth round ----
+
+    // Protective folder bits survive: an existing sticky folder, a recreated set-group-ID project folder
+    void folderSpecialBitsAreKept()
+    {
+        gid_t groups[64];
+        const int count = ::getgroups(64, groups);
+        gid_t team = getgid();
+        for (int i = 0; i < count; ++i) {
+            if (groups[i] != getgid()) {
+                team = groups[i];
+            }
+        }
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("drop"));
+        setMode(dir.path() + "/drop", 01777);
+        writeFile(dir.path() + "/drop/x", "x");
+        QVERIFY(QDir(dir.path()).mkdir("project"));
+        QVERIFY(::chown(QFile::encodeName(dir.path() + "/project").constData(), uid_t(-1), team) == 0);
+        setMode(dir.path() + "/project", 02770);
+        writeFile(dir.path() + "/project/plan.txt", "plan");
+        writeFile(dir.path() + "/a.txt", "v1");
+        if (modeOf(dir.path() + "/project") != mode_t(02770)) {
+            QSKIP("set-group-ID folders can't be made here");
+        }
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QDir(dir.path() + "/project").removeRecursively());
+        writeFile(dir.path() + "/a.txt", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+
+        QVERIFY2(git.restoreFolder(one), qPrintable(git.lastError()));
+        QCOMPARE(modeOf(dir.path() + "/drop"), mode_t(01777)); // unchanged existing folder kept
+        QCOMPARE(modeOf(dir.path() + "/project"), mode_t(02770));
+        struct stat st {};
+        QVERIFY(::stat(QFile::encodeName(dir.path() + "/project").constData(), &st) == 0);
+        QCOMPARE(st.st_gid, team);
+    }
+
+    // A recorded group the user doesn't belong to: refused before anything changes
+    void unrestorableGroupRefusesRestore()
+    {
+        gid_t groups[64];
+        const int count = ::getgroups(64, groups);
+        for (int i = 0; i < count; ++i) {
+            if (groups[i] == 0) {
+                QSKIP("this account is in group 0");
+            }
+        }
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/a.txt", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        // one's record says a.txt belongs to group 0
+        const QByteArray uid = QByteArray::number(getuid());
+        QProcess hash;
+        hash.start("git", {"--git-dir=" + git.gitDir(), "hash-object", "-w", "--stdin"});
+        hash.write("700 " + uid + ' ' + QByteArray::number(getgid()) + " d " + '\0' + "644 " + uid + " 0 f a.txt" + '\0');
+        hash.closeWriteChannel();
+        QVERIFY(hash.waitForFinished());
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "add", "-f", "-C",
+                            QString::fromLatin1(hash.readAllStandardOutput().trimmed()), one.id});
+        QVERIFY(!git.restoreFiles(one, {"a.txt"}));
+        QVERIFY(git.lastError().contains("a.txt"));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
+    }
+
+    // Default ACLs: also where a file becomes a folder again, and for a readable file in a private folder
+    void defaultAclRefusesNewFolders_data()
+    {
+        QTest::addColumn<bool>("blocker");
+        QTest::newRow("file where the folder was") << true;
+        QTest::newRow("private folder with a readable file") << false;
+    }
+    void defaultAclRefusesNewFolders()
+    {
+        QFETCH(bool, blocker);
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("p"));
+        writeFile(dir.path() + "/p/readme", "readable");
+        setMode(dir.path() + "/p", 0700);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QDir(dir.path() + "/p").removeRecursively());
+        if (blocker) {
+            writeFile(dir.path() + "/p", "a file now");
+        }
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        const QByteArray acl = QByteArray::fromHex("0200000001000700ffffffff04000500ffffffff20000500ffffffff");
+        if (::setxattr(QFile::encodeName(dir.path()).constData(), "system.posix_acl_default", acl.constData(),
+                       size_t(acl.size()), 0)
+            != 0) {
+            QSKIP("this file system has no POSIX ACLs");
+        }
+        QVERIFY(!git.restoreFiles(one, {"p/readme"}));
+        QVERIFY(!QFileInfo(dir.path() + "/p").isDir());
+    }
+
+    // ---- item 5, sixth round ----
+
+    // An existing folder that can be entered but not listed (0300): left alone when its recorded mode
+    // already matches; when it would have to change, the restore is refused before any file changes
+    void unlistableFolderOnWholeRestore_data()
+    {
+        QTest::addColumn<bool>("recordedUnlistable");
+        QTest::newRow("matches: restored") << true;
+        QTest::newRow("must change: refused") << false;
+    }
+    void unlistableFolderOnWholeRestore()
+    {
+        if (getuid() == 0) {
+            QSKIP("root ignores permissions");
+        }
+        QFETCH(bool, recordedUnlistable);
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("locked"));
+        writeFile(dir.path() + "/locked/inside.txt", "inside");
+        writeFile(dir.path() + "/doc.txt", "first");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("readable"), Git::Result::Created);
+        if (recordedUnlistable) {
+            setMode(dir.path() + "/locked", 0300);
+            QCOMPARE(git.createCheckpoint("unlistable"), Git::Result::Created); // a permission change alone
+        }
+        const Checkpoint target = git.checkpoints().first();
+        setMode(dir.path() + "/locked", 0300);
+        writeFile(dir.path() + "/doc.txt", "second");
+        QCOMPARE(git.createCheckpoint("later"), Git::Result::Created);
+
+        const bool ok = git.restoreFolder(target);
+        setMode(dir.path() + "/locked", 0700);
+        if (recordedUnlistable) {
+            QVERIFY2(ok, qPrintable(git.lastError()));
+            QCOMPARE(readFile(dir.path() + "/doc.txt"), QByteArray("first"));
+        } else {
+            QVERIFY(!ok);
+            QVERIFY(git.lastError().contains("locked"));
+            QCOMPARE(readFile(dir.path() + "/doc.txt"), QByteArray("second"));
+        }
+    }
+
+    // Restoring a deleted folder that can't be restored exactly: refused, and the folder stays absent
+    void refusedRestoreDoesNotRecreateFolder_data()
+    {
+        QTest::addColumn<bool>("acl");
+        QTest::newRow("set-group-ID file") << false;
+        QTest::newRow("default ACL on the parent") << true;
+    }
+    void refusedRestoreDoesNotRecreateFolder()
+    {
+        QFETCH(bool, acl);
+        QTemporaryDir parent;
+        const QString folder = parent.path() + "/protected";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/file", "x");
+        if (!acl) {
+            setMode(folder + "/file", 02600);
+            if (modeOf(folder + "/file") != mode_t(02600)) {
+                QSKIP("set-group-ID can't be set here");
+            }
+        }
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QDir(folder).removeRecursively());
+        if (acl) {
+            const QByteArray value = QByteArray::fromHex("0200000001000700ffffffff04000500ffffffff20000500ffffffff");
+            if (::setxattr(QFile::encodeName(parent.path()).constData(), "system.posix_acl_default", value.constData(),
+                           size_t(value.size()), 0)
+                != 0) {
+                QSKIP("this file system has no POSIX ACLs");
+            }
+        }
+        QVERIFY(!git.restoreFolder(one));
+        QVERIFY(!QFile::exists(folder));
+    }
+
+    // A file recorded with the sticky bit: refused before anything changes
+    void stickyFileRefusesRestore()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/odd", "v1");
+        setMode(dir.path() + "/odd", 01600);
+        if (modeOf(dir.path() + "/odd") != mode_t(01600)) {
+            QSKIP("the sticky bit can't be set on files here");
+        }
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        setMode(dir.path() + "/odd", 0600);
+        writeFile(dir.path() + "/odd", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        QVERIFY(!git.restoreFiles(one, {"odd"}));
+        QCOMPARE(readFile(dir.path() + "/odd"), QByteArray("v2"));
+        QCOMPARE(modeOf(dir.path() + "/odd"), mode_t(0600));
+    }
+
+    // ---- item 5, seventh round ----
+
+    // Files git converts on the way out (CRLF line endings) are verified and get their modes back
+    void convertedFilesAreRestored()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/.gitattributes", "*.txt text eol=crlf\n");
+        writeFile(dir.path() + "/a.txt", "one\r\ntwo\r\nthree\r\n");
+        writeFile(dir.path() + "/b.txt", "alpha\r\nbeta\r\n");
+        setMode(dir.path() + "/b.txt", 0600);
+        writeFile(dir.path() + "/plain.bin", "raw");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/a.txt", "changed\r\n");
+        writeFile(dir.path() + "/b.txt", "changed\r\n");
+        writeFile(dir.path() + "/plain.bin", "changed");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+
+        QVERIFY2(git.restoreFiles(one, {"a.txt", "b.txt", "plain.bin"}), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("one\r\ntwo\r\nthree\r\n"));
+        QCOMPARE(readFile(dir.path() + "/b.txt"), QByteArray("alpha\r\nbeta\r\n"));
+        QCOMPARE(readFile(dir.path() + "/plain.bin"), QByteArray("raw"));
+        QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0644));
+        QCOMPARE(modeOf(dir.path() + "/b.txt"), mode_t(0600));
+        QVERIFY2(git.restoreFolder(git.checkpoints().at(1)), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("changed\r\n"));
+    }
+
+    // An unchanged file whose mode must change but which can't be read to verify it: refused
+    // before anything is written
+    void unverifiableExistingFileRefusesRestore()
+    {
+        if (getuid() == 0) {
+            QSKIP("root can read unreadable files");
+        }
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/sealed", "same");
+        writeFile(dir.path() + "/doc.txt", "first");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/doc.txt", "second");
+        setMode(dir.path() + "/sealed", 0200); // same bytes, other mode, unreadable
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        const bool ok = git.restoreFolder(one);
+        setMode(dir.path() + "/sealed", 0600);
+        QVERIFY(!ok);
+        QVERIFY(git.lastError().contains("sealed"));
+        QCOMPARE(readFile(dir.path() + "/doc.txt"), QByteArray("second"));
+    }
+
+    // While the folder is missing, git may only read: anything that would write a work tree is refused
+    void missingFolderAllowsOnlyReading()
+    {
+        QTemporaryDir root;
+        QTemporaryDir parent;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        const QString folder = parent.path() + "/protected";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/a.txt", "v1");
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString head = git.checkpoints().first().id;
+        QVERIFY(QDir(folder).removeRecursively());
+        QCOMPARE(Cmd::runHelper({"git", git.gitDir(), folder, "ls-tree", "-r", "-z", "--name-only", head}).exitCode, 0);
+        QCOMPARE(Cmd::runHelper({"git", git.gitDir(), folder, "restore", "--source=" + head, "--staged", "--worktree",
+                                 "--", "."})
+                     .exitCode,
+                 3);
+        QCOMPARE(Cmd::runHelper({"git", git.gitDir(), folder, "add", "-A", "--ignore-errors", "--", "."}).exitCode, 3);
+        QVERIFY(QDir(git.gitDir() + ".empty").isEmpty());
+        QVERIFY(!QFile::exists(folder));
     }
 };
 

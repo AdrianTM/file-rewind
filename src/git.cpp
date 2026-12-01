@@ -31,7 +31,10 @@
 #include <QHash>
 #include <QLocale>
 #include <QMap>
+#include <QDataStream>
+#include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
 #include <QSysInfo>
@@ -42,6 +45,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 namespace
@@ -154,6 +158,10 @@ namespace
 QString testUserStoreRoot;
 QString testSystemStoreRoot;
 bool testForceElevation = false;
+bool testActAsRoot = false;
+bool testFailMetadata = false;
+bool testFailRecord = false;
+QString testLockHolder;
 int lockWaitMs = 20000;
 int testRootTrustUid = -1;
 
@@ -211,7 +219,7 @@ bool Git::createFolderSafely(const QString &path)
     const QStringList missing = path.mid(base.length()).split('/', Qt::SkipEmptyParts);
     for (const QString &part : missing) {
         base += '/' + part;
-        if (::mkdir(QFile::encodeName(base).constData(), 0755) != 0
+        if (::mkdir(QFile::encodeName(base).constData(), 0700) != 0
             || ::lstat(QFile::encodeName(base).constData(), &st) != 0 || !S_ISDIR(st.st_mode)
             || st.st_uid != ::getuid()) {
             return false;
@@ -304,6 +312,27 @@ void Git::setLockWaitForTesting(int milliseconds)
     lockWaitMs = milliseconds;
 }
 
+void Git::setActAsRootForTesting(int uid)
+{
+    testActAsRoot = uid >= 0;
+    testRootTrustUid = uid;
+}
+
+void Git::setFailMetadataForTesting(bool on)
+{
+    testFailMetadata = on;
+}
+
+void Git::setFailRecordForTesting(bool on)
+{
+    testFailRecord = on;
+}
+
+void Git::setLockHolderForTesting(const QString &token)
+{
+    testLockHolder = token;
+}
+
 void Git::setForceElevationForTesting(bool on)
 {
     testForceElevation = on;
@@ -362,13 +391,13 @@ void Git::setFolder(const QString &folder)
     storageMode = Storage::Central;
     const QString userRepo = userStoreRoot() + '/' + storeName(workTree);
     const bool writable = QFileInfo(existingAncestor(workTree)).isWritable();
-    if (!testForceElevation && !Cmd::isRoot() && (writable || QFileInfo(userRepo).isDir())) {
+    if (!testForceElevation && !testActAsRoot && !Cmd::isRoot() && (writable || QFileInfo(userRepo).isDir())) {
         repoDir = userRepo;
         elevate = false;
     } else {
         // System folders: kept by root in a private (0700) store
         repoDir = systemStoreRoot() + '/' + storeName(workTree);
-        elevate = testForceElevation || !Cmd::isRoot();
+        elevate = !testActAsRoot && (testForceElevation || !Cmd::isRoot());
     }
     checkRootTrust();
 }
@@ -406,8 +435,37 @@ CmdResult Git::git(const QStringList &args, const QByteArray &input)
                           QStringLiteral("-c"), QStringLiteral("user.email=") + email,
                           QStringLiteral("--no-optional-locks"),
                           QStringLiteral("--literal-pathspecs"),
-                          QStringLiteral("--git-dir=") + repoDir,
-                          QStringLiteral("--work-tree=") + workTree};
+                          QStringLiteral("--git-dir=") + repoDir};
+    if (folderExists()) {
+        fullArgs << QStringLiteral("--work-tree=") + workTree;
+    } else {
+        // A deleted folder: only commands that don't touch a work tree. git rejects a missing work
+        // tree (also the one recorded in the store's settings), so they get an empty, private folder
+        // of the central store (never next to the store: an old store lives inside the folder, which
+        // may be back by now). It is never removed.
+        static const QStringList readOnly {QStringLiteral("rev-parse"), QStringLiteral("log"),
+                                           QStringLiteral("ls-tree"), QStringLiteral("cat-file"),
+                                           QStringLiteral("count-objects"), QStringLiteral("merge-base"),
+                                           QStringLiteral("check-attr")};
+        const bool allowed = !args.isEmpty() && storageMode == Storage::Central
+                             && (readOnly.contains(args.first())
+                                 || (args.first() == QLatin1String("notes") && args.contains(QStringLiteral("show")))
+                                 || (args.first() == QLatin1String("diff") && args.contains(QStringLiteral("--cached")))
+                                 || (args.first() == QLatin1String("config") && args.contains(QStringLiteral("--get"))));
+        const QByteArray empty = QFile::encodeName(QFileInfo(repoDir).absolutePath() + QStringLiteral("/empty"));
+        if (allowed) {
+            ::mkdir(empty.constData(), 0700); // checked below, without following links
+        }
+        struct stat st {};
+        if (!allowed || ::lstat(empty.constData(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()
+            || (st.st_mode & 077) != 0) {
+            CmdResult refused;
+            refused.exitCode = 1;
+            refused.err = "the folder does not exist";
+            return refused;
+        }
+        fullArgs << QStringLiteral("--work-tree=") + QFile::decodeName(empty);
+    }
     if (storageMode == Storage::Central) {
         // A personal global ignore list must not silently leave files out of checkpoints
         fullArgs << QStringLiteral("-c") << QStringLiteral("core.excludesFile=/dev/null");
@@ -416,7 +474,11 @@ CmdResult Git::git(const QStringList &args, const QByteArray &input)
         fullArgs << QStringLiteral("-C") << workTree;
     }
     fullArgs += args;
-    const CmdResult result = Cmd::run(gitProgram(), fullArgs, input);
+    // A fixed locale: some of git's messages are recognised ("no note found")
+    const CmdResult result = Cmd::run(QStringLiteral("/usr/bin/env"),
+                                      QStringList {QStringLiteral("LC_ALL=C"), QStringLiteral("LANGUAGE="), gitProgram()}
+                                          + fullArgs,
+                                      input);
     authCancelled = result.authCancelled;
     return result;
 }
@@ -442,6 +504,14 @@ QString Git::lockName() const
            + QStringLiteral(".lock");
 }
 
+// Names one holding of the lock (from taking it to giving it up), for the steps of a restore
+static QString newAcquisition()
+{
+    QByteArray random(16, Qt::Uninitialized);
+    QRandomGenerator::system()->fillRange(reinterpret_cast<quint32 *>(random.data()), 4);
+    return QStringLiteral("self:") + QString::fromLatin1(random.toHex());
+}
+
 bool Git::lockStore()
 {
     if (lockDepth > 0) { // already held by this object: nested operation
@@ -460,6 +530,7 @@ bool Git::lockStore()
             return false;
         }
         lockDepth = 1;
+        acquisition = newAcquisition();
         return true;
     }
     // One persistent lock file per folder, never removed, flock()ed while writing: the kernel drops
@@ -501,6 +572,7 @@ bool Git::lockStore()
         delete held;
     });
     lockDepth = 1; // only once the lock is really held
+    acquisition = newAcquisition();
     return true;
 }
 
@@ -509,6 +581,7 @@ void Git::unlockStore()
     if (lockDepth == 0 || --lockDepth > 0) {
         return;
     }
+    acquisition.clear();
     if (elevate) {
         Cmd::runHelper({QStringLiteral("unlock"), repoDir, workTree});
     } else {
@@ -573,7 +646,7 @@ bool Git::ensureRepo()
         return false;
     }
 
-    CmdResult result = git({QStringLiteral("init"), QStringLiteral("-q")});
+    CmdResult result = git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--object-format=sha1")});
     if (!result.ok()) {
         setError(result);
         return false;
@@ -752,9 +825,47 @@ QList<FileChange> Git::changesSince(const QString &id)
         }
     }
 
+    addPermissionChanges(id, &changes);
     std::sort(changes.begin(), changes.end(),
               [](const FileChange &a, const FileChange &b) { return a.path.localeAwareCompare(b.path) < 0; });
     return changes;
+}
+
+// Files whose contents are the same as in checkpoint id but whose permissions or owner differ
+void Git::addPermissionChanges(const QString &id, QList<FileChange> *changes)
+{
+    Metadata saved;
+    if (id.isEmpty() || readMetadata(id, &saved) != MetaStatus::Ok) {
+        return; // nothing recorded to compare with
+    }
+    QSet<QByteArray> listed;
+    for (const FileChange &change : std::as_const(*changes)) {
+        listed.insert(change.path.toUtf8());
+    }
+    QSet<QByteArray> needed;
+    for (auto it = saved.cbegin(); it != saved.cend(); ++it) {
+        if (!listed.contains(it.key())) {
+            needed.insert(it.key());
+        }
+    }
+    Metadata now;
+    if (!scanMetadataFor(needed, &now)) {
+        return;
+    }
+    for (const QByteArray &path : std::as_const(needed)) {
+        const FileMeta before = saved.value(path);
+        const FileMeta after = now.value(path);
+        if (now.contains(path) && after.type == before.type
+            && ((after.type != 'l' && (after.mode & 07777) != (before.mode & 07777)) || after.uid != before.uid
+                || after.gid != before.gid)) {
+            FileChange change;
+            change.kind = FileChange::Kind::Modified;
+            change.path = path == "." ? QString() : QString::fromUtf8(path);
+            change.permissionsOnly = true;
+            change.folder = after.type == 'd'; // only restored together with the whole folder
+            changes->append(change);
+        }
+    }
 }
 
 QList<FileChange> Git::unsavedChanges()
@@ -853,18 +964,27 @@ Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, c
         // Some files could not be read; keep going with the rest but tell the user
     }
 
+    bool onlyMetadata = false;
     if (!firstCheckpoint) {
         QStringList diffArgs {QStringLiteral("diff"), QStringLiteral("--cached"), QStringLiteral("--quiet"),
                               QStringLiteral("--")};
         diffArgs += files;
         if (git(diffArgs).ok()) {
-            return Result::NothingToSave;
+            // Same contents: still a checkpoint if permissions or owners changed
+            bool changed = false;
+            if (!metadataChanged(files, &changed)) {
+                return Result::Failed;
+            }
+            if (!changed) {
+                return Result::NothingToSave;
+            }
+            onlyMetadata = true;
         }
     }
 
     QStringList commitArgs {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--no-verify"),
                             QStringLiteral("--cleanup=whitespace"), QStringLiteral("-F"), QStringLiteral("-")};
-    if (firstCheckpoint) {
+    if (firstCheckpoint || onlyMetadata) {
         commitArgs << QStringLiteral("--allow-empty");
     }
     if (!files.isEmpty()) {
@@ -874,6 +994,14 @@ Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, c
     if (!committed.ok()) {
         setError(committed);
         return Result::Failed;
+    }
+    if (!recordMetadata(files)) {
+        // The checkpoint exists but without permissions: the next one records them (a checkpoint
+        // without them counts as changed), and a restore can't rely on this one
+        if (kind == Checkpoint::Kind::Safety) {
+            return Result::Failed;
+        }
+        error = tr("The checkpoint was saved, but the permissions of its files could not be:") + '\n' + error;
     }
     return Result::Created;
 }
@@ -887,7 +1015,11 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
         return false;
     }
     if (!folderExists()) {
-        // The folder was deleted or moved: recreate it so the checkpoint can be put back
+        // The folder was deleted or moved: recreate it so the checkpoint can be put back, but only
+        // after checking (against the latest checkpoint) that the restore can be done exactly
+        if (!checkPrivateCreation(target.id, headId(), {}, true)) {
+            return false;
+        }
         bool made = false;
         if (elevate) {
             made = Cmd::runHelper({QStringLiteral("mkdir"), repoDir, workTree}).ok();
@@ -896,7 +1028,12 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
             checkRootTrust();
             made = untrusted.isEmpty() && QFileInfo(repoDir).isDir() && createFolderSafely(workTree);
         } else {
-            made = QDir().mkpath(workTree);
+            // Private until the folder's recorded permissions are applied
+            made = privately([this] {
+                       CmdResult result;
+                       result.exitCode = QDir().mkpath(workTree) ? 0 : 1;
+                       return result;
+                   }).ok();
         }
         if (!made) {
             error = tr("Could not create the folder %1").arg(workTree);
@@ -909,11 +1046,15 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
         return false;
     }
 
-    const CmdResult restored = git({QStringLiteral("restore"), QStringLiteral("--source=") + target.id,
-                                    QStringLiteral("--staged"), QStringLiteral("--worktree"), QStringLiteral("--"),
-                                    QStringLiteral(".")});
-    if (!restored.ok()) {
-        setError(restored);
+    Metadata targetMeta;
+    if (readMetadata(target.id, &targetMeta) == MetaStatus::Failed) { // checked before anything changes
+        return false;
+    }
+    const QString safety = headId();
+    if (!checkPrivateCreation(target.id, safety, {}, true)) {
+        return false;
+    }
+    if (!restoreCheckout(target.id, safety, {}, true) || !applyMetadata(target, safety, {}, true)) {
         return false;
     }
     return createCheckpoint(tr("Restored to ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Restore) != Result::Failed;
@@ -1178,10 +1319,12 @@ bool Git::saveBeforeRestore(const Checkpoint &target, const QStringList &files, 
                             QStringList *affected, QString *safetyId)
 {
     QByteArray staged;
+    const QString headBefore = headId();
     bool ok = stageRestoreCollisions(target, files, affected, &staged);
     if (ok && createCheckpoint(label, Checkpoint::Kind::Safety) == Result::Failed) {
         ok = false;
-        if (!staged.isEmpty()) {
+        // Take back only what this operation staged, and only if it wasn't committed after all
+        if (!staged.isEmpty() && headId() == headBefore) {
             const QString reason = error;
             const CmdResult removed = git({QStringLiteral("update-index"), QStringLiteral("--force-remove"),
                                            QStringLiteral("-z"), QStringLiteral("--stdin")},
@@ -1191,6 +1334,16 @@ bool Git::saveBeforeRestore(const Checkpoint &target, const QStringList &files, 
                 error += QStringLiteral("\n\n") + tr("Also, some files could not be unstaged again:") + ' '
                          + removed.errText();
             }
+        }
+    }
+    if (ok) {
+        // The checkpoint the restore can be undone to must describe every file's permissions
+        Metadata saved;
+        if (readMetadata(headId(), &saved) != MetaStatus::Ok) {
+            if (error.isEmpty()) {
+                error = tr("The permissions of the current files could not be saved.");
+            }
+            ok = false;
         }
     }
     if (!ok) {
@@ -1226,13 +1379,16 @@ bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QStri
         *affected = changed;
     }
 
-    // Files that did not exist in the checkpoint are removed by git restore
-    QStringList args {QStringLiteral("restore"), QStringLiteral("--source=") + target.id, QStringLiteral("--staged"),
-                      QStringLiteral("--worktree"), QStringLiteral("--")};
-    args += files; // only what was asked for; "changed" (with blocking entries) is for Undo
-    const CmdResult restored = git(args);
-    if (!restored.ok()) {
-        setError(restored);
+    // Only what was asked for is restored; "changed" (with blocking entries) is for Undo
+    Metadata targetMeta;
+    if (readMetadata(target.id, &targetMeta) == MetaStatus::Failed) { // checked before anything changes
+        return false;
+    }
+    const QString safety = headId();
+    if (!checkPrivateCreation(target.id, safety, files, false)) {
+        return false;
+    }
+    if (!restoreCheckout(target.id, safety, files, false) || !applyMetadata(target, safety, files, false)) {
         return false;
     }
     const QString label = files.size() == 1
@@ -1240,14 +1396,1190 @@ bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QStri
                               : tr("Restored %n file(s) from ‘%1’", nullptr, int(files.size())).arg(referenceName(target));
     // The safety checkpoint left the index equal to it, and git restore --staged staged exactly
     // the restored paths (including removals and file/folder swaps), so commit the index as it is
-    const QStringList commitArgs {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--no-verify"),
-                                  QStringLiteral("--cleanup=whitespace"), QStringLiteral("-F"), QStringLiteral("-")};
+    // (a restore that changed only permissions is still recorded)
+    bool metadataOnly = false;
+    if (git({QStringLiteral("diff"), QStringLiteral("--cached"), QStringLiteral("--quiet")}).ok()) {
+        if (!metadataChanged({}, &metadataOnly)) {
+            return false;
+        }
+        if (!metadataOnly) {
+            return true; // nothing at all changed
+        }
+    }
+    QStringList commitArgs {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--no-verify"),
+                            QStringLiteral("--cleanup=whitespace"), QStringLiteral("-F"), QStringLiteral("-")};
+    if (metadataOnly) {
+        commitArgs << QStringLiteral("--allow-empty");
+    }
     const CmdResult committed = git(commitArgs, commitMessage(label, Checkpoint::Kind::Restore).toUtf8());
-    if (!committed.ok() && !git({QStringLiteral("diff"), QStringLiteral("--cached"), QStringLiteral("--quiet")}).ok()) {
+    if (!committed.ok()) {
         setError(committed);
         return false;
     }
+    return recordMetadata({});
+}
+
+// Runs a restore with umask 077: whatever git creates starts private, and is opened up only when
+// the recorded metadata is applied (an interrupted restore never exposes a private file)
+CmdResult Git::privately(const std::function<CmdResult()> &operation)
+{
+    const mode_t previous = ::umask(077);
+    const CmdResult result = operation();
+    ::umask(previous);
+    return result;
+}
+
+// ---- File metadata (permissions, owner, group) ------------------------------------------------
+// Git records only whether a file is executable. So each checkpoint also gets a note (in
+// refs/notes/restore-gui-meta) of "mode uid gid type path" records for every entry of its tree,
+// the folders above them and the folder itself ("."). Restores create everything private
+// (umask 077) and then give each restored entry its recorded metadata.
+// For system folders, recording and applying run as the installed program as root (started by the
+// helper), so the metadata always comes from the trusted store and the folder, never the caller.
+
+namespace
+{
+const QString metadataRef = QStringLiteral("--ref=restore-gui-meta");
+
+bool parseMetadata(const QByteArray &data, Git::Metadata *map)
+{
+    map->clear();
+    if (!data.isEmpty() && !data.endsWith('\0')) {
+        return false; // cut short
+    }
+    for (const QByteArray &record : data.split('\0')) {
+        if (record.isEmpty()) {
+            continue;
+        }
+        // "mode uid gid type path"; the path may contain anything but NUL ("" or "." is the folder)
+        const QList<QByteArray> fields = record.split(' ');
+        if (fields.size() < 5 || fields.at(3).size() != 1) {
+            return false;
+        }
+        bool okMode = false;
+        bool okUid = false;
+        bool okGid = false;
+        Git::FileMeta meta;
+        meta.mode = fields.at(0).toUInt(&okMode, 8);
+        meta.uid = fields.at(1).toUInt(&okUid);
+        meta.gid = fields.at(2).toUInt(&okGid);
+        meta.type = fields.at(3).at(0);
+        QByteArray path = record.mid(fields.at(0).size() + fields.at(1).size() + fields.at(2).size() + fields.at(3).size() + 4);
+        if (path.isEmpty()) {
+            path = ".";
+        }
+        if (!okMode || !okUid || !okGid || meta.mode > 07777) {
+            return false;
+        }
+        map->insert(path, meta);
+    }
     return true;
+}
+
+QByteArray formatMetadata(const QByteArray &path, const Git::FileMeta &meta)
+{
+    return QByteArray::number(meta.mode & 07777, 8) + ' ' + QByteArray::number(meta.uid) + ' '
+           + QByteArray::number(meta.gid) + ' ' + meta.type + ' ' + path + '\0';
+}
+
+QList<QByteArray> parents(const QByteArray &path)
+{
+    QList<QByteArray> list;
+    for (qsizetype slash = path.indexOf('/'); slash > 0; slash = path.indexOf('/', slash + 1)) {
+        list.append(path.left(slash));
+    }
+    return list;
+}
+
+bool sameType(const Git::Metadata &map, const QByteArray &path, char type)
+{
+    return map.contains(path) && map.value(path).type == type;
+}
+
+// Opens the folder that holds rel (relative to root) without following any symlink on the way.
+// O_PATH: passing through a folder needs only permission to enter it, not to list it.
+int openParent(const QByteArray &root, const QByteArray &rel, QByteArray *leaf)
+{
+    int dir = ::open(root.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const QList<QByteArray> parts = rel.split('/');
+    for (qsizetype i = 0; dir >= 0 && i + 1 < parts.size(); ++i) {
+        const int next = ::openat(dir, parts.at(i).constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        ::close(dir);
+        dir = next;
+    }
+    *leaf = parts.last();
+    return dir;
+}
+} // namespace
+
+// Mode, owner and type of the folder and everything in it, as the same user as the restore
+bool Git::scanMetadata(Metadata *out)
+{
+    out->clear();
+    if (!folderExists()) {
+        return true;
+    }
+    CmdResult result;
+    if (elevate) {
+        result = Cmd::runHelper({QStringLiteral("metadata"), repoDir, workTree});
+    } else {
+        result = Cmd::run(QStringLiteral("/usr/bin/env"),
+                          {QStringLiteral("LC_ALL=C"), QStringLiteral("/usr/bin/find"), QStringLiteral("-P"),
+                           QStringLiteral("."), QStringLiteral("("), QStringLiteral("-path"), QStringLiteral("./.git"),
+                           QStringLiteral("-prune"), QStringLiteral(")"), QStringLiteral("-o"),
+                           QStringLiteral("-printf"), QStringLiteral("%m %U %G %y %P\\0")},
+                          {}, workTree);
+    }
+    // find exits with 1 when some folders could not be read: what it saw is still right, and callers
+    // check that everything they need was seen. Anything else (or a damaged listing) is a failure.
+    if ((result.exitCode != 0 && result.exitCode != 1) || result.authCancelled || !parseMetadata(result.out, out)) {
+        setError(result);
+        error = tr("The permissions of some files could not be read.") + '\n' + error;
+        return false;
+    }
+    return true;
+}
+
+// Metadata of named entries, looked up by exact path (a folder that can be entered but not listed
+// still lets them be seen), never through a symlink
+bool Git::statPaths(const QList<QByteArray> &paths, Metadata *out)
+{
+    if (paths.isEmpty() || !folderExists()) {
+        return true;
+    }
+    if (elevate) {
+        QStringList args {QStringLiteral("metadata"), repoDir, workTree, QStringLiteral("--")};
+        for (const QByteArray &path : paths) {
+            args << QString::fromUtf8(path);
+        }
+        const CmdResult result = Cmd::runHelper(args);
+        Metadata found;
+        if ((result.exitCode != 0 && result.exitCode != 1) || !parseMetadata(result.out, &found)) {
+            setError(result);
+            return false;
+        }
+        for (auto it = found.cbegin(); it != found.cend(); ++it) {
+            out->insert(it.key().startsWith("./") ? it.key().mid(2) : it.key(), it.value());
+        }
+        return true;
+    }
+    const QByteArray root = QFile::encodeName(workTree);
+    for (const QByteArray &path : paths) {
+        QByteArray leaf;
+        const int dir = openParent(root, path, &leaf);
+        struct stat st {};
+        if (dir >= 0 && ::fstatat(dir, leaf.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            FileMeta meta;
+            meta.mode = st.st_mode & 07777;
+            meta.uid = st.st_uid;
+            meta.gid = st.st_gid;
+            meta.type = S_ISDIR(st.st_mode) ? 'd' : S_ISLNK(st.st_mode) ? 'l' : S_ISREG(st.st_mode) ? 'f' : '?';
+            out->insert(path, meta);
+        }
+        if (dir >= 0) {
+            ::close(dir);
+        }
+    }
+    return true;
+}
+
+// The scan, completed by exact lookups for needed entries it couldn't reach
+bool Git::scanMetadataFor(const QSet<QByteArray> &needed, Metadata *out)
+{
+    if (!scanMetadata(out)) {
+        return false;
+    }
+    QList<QByteArray> missing;
+    for (const QByteArray &path : needed) {
+        if (path != "." && !out->contains(path)) {
+            missing.append(path);
+        }
+    }
+    std::sort(missing.begin(), missing.end());
+    return statPaths(missing, out);
+}
+
+// None: the checkpoint has no metadata (made by an older version); Failed: it couldn't be read
+Git::MetaStatus Git::readMetadata(const QString &id, Metadata *out)
+{
+    out->clear();
+    const CmdResult result = git({QStringLiteral("notes"), metadataRef, QStringLiteral("show"), id});
+    if (result.ok()) {
+        // Complete: well-formed, terminated, and covering every entry of the checkpoint
+        bool treeOk = false;
+        const QHash<QByteArray, char> types = treeTypes(id, {}, &treeOk);
+        bool complete = treeOk && parseMetadata(result.out, out) && sameType(*out, ".", 'd');
+        for (auto it = types.cbegin(); complete && it != types.cend(); ++it) {
+            // every entry recorded, with the type git has for it, below recorded folders
+            complete = it.value() == 'g' || sameType(*out, it.key(), it.value());
+            for (const QByteArray &parent : parents(it.key())) {
+                complete = complete && sameType(*out, parent, 'd');
+            }
+        }
+        if (complete) {
+            return MetaStatus::Ok;
+        }
+        out->clear();
+        error = tr("The saved permissions of a checkpoint are damaged.");
+        return MetaStatus::Failed;
+    }
+    if (result.exitCode == 1 && result.err.contains("no note found")) {
+        return MetaStatus::None;
+    }
+    setError(result);
+    return MetaStatus::Failed;
+}
+
+// Live metadata for the entries of the latest checkpoint (limited to a selection, if any)
+bool Git::currentMetadata(const QStringList &selection, Metadata *out, Metadata *previous)
+{
+    out->clear();
+    const CmdResult tree = git({QStringLiteral("ls-tree"), QStringLiteral("-r"), QStringLiteral("-z"),
+                                QStringLiteral("--name-only"), QStringLiteral("HEAD")});
+    if (!tree.ok()) {
+        setError(tree);
+        return false;
+    }
+    QSet<QByteArray> needed;
+    for (const QByteArray &path : tree.out.split('\0')) {
+        if (!path.isEmpty()) {
+            needed.insert(path);
+            for (const QByteArray &parent : parents(path)) {
+                needed.insert(parent);
+            }
+        }
+    }
+    Metadata live;
+    if (!scanMetadataFor(needed, &live)) {
+        return false;
+    }
+    QSet<QByteArray> selected;
+    for (const QString &path : selection) {
+        selected.insert(path.toUtf8());
+    }
+    auto inSelection = [&](const QByteArray &path) {
+        if (selected.isEmpty() || selected.contains(path)) {
+            return true;
+        }
+        for (const QByteArray &parent : parents(path)) {
+            if (selected.contains(parent)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    QSet<QByteArray> wanted {QByteArrayLiteral(".")};
+    for (const QByteArray &path : tree.out.split('\0')) {
+        if (!path.isEmpty()) {
+            wanted.insert(path);
+            for (const QByteArray &parent : parents(path)) {
+                wanted.insert(parent);
+            }
+        }
+    }
+    QStringList missing;
+    for (const QByteArray &path : std::as_const(wanted)) {
+        // Outside a selection, the previous checkpoint's metadata still describes the commit
+        if (!inSelection(path) && previous && previous->contains(path)) {
+            out->insert(path, previous->value(path));
+        } else if (live.contains(path)) {
+            out->insert(path, live.value(path));
+        } else if (inSelection(path)) {
+            missing << QString::fromUtf8(path); // in the checkpoint but couldn't be looked at
+        }
+    }
+    if (!missing.isEmpty()) {
+        error = tr("The permissions of some files could not be read:") + '\n' + missing.mid(0, 5).join('\n');
+        return false;
+    }
+    return true;
+}
+
+// Has the metadata changed since the latest checkpoint? (A mode change alone is worth a checkpoint.)
+bool Git::metadataChanged(const QStringList &selection, bool *changed)
+{
+    *changed = false;
+    Metadata saved;
+    const MetaStatus status = readMetadata(QStringLiteral("HEAD"), &saved);
+    if (status == MetaStatus::Failed) {
+        return false;
+    }
+    if (status == MetaStatus::None) {
+        *changed = true; // no permissions saved yet (older version, or saving them failed): save them now
+        return true;
+    }
+    Metadata now;
+    if (!currentMetadata(selection, &now, &saved)) {
+        return false;
+    }
+    *changed = now != saved;
+    return true;
+}
+
+bool Git::recordMetadata(const QStringList &selection)
+{
+    if (elevate) {
+        const CmdResult result = Cmd::runHelper(QStringList {QStringLiteral("record-metadata"), repoDir, workTree,
+                                                             QStringLiteral("--")}
+                                                + selection);
+        if (!result.ok()) {
+            setError(result);
+            return false;
+        }
+        return true;
+    }
+    return recordMetadataHere(selection);
+}
+
+// Writes the note for the latest checkpoint (as the program itself, or as root for the helper)
+bool Git::recordMetadataHere(const QStringList &selection)
+{
+    Metadata previous;
+    const CmdResult parent = git({QStringLiteral("rev-parse"), QStringLiteral("-q"), QStringLiteral("--verify"),
+                                  QStringLiteral("HEAD^")});
+    if (!selection.isEmpty() && parent.ok() && readMetadata(parent.outText(), &previous) == MetaStatus::Failed) {
+        return false;
+    }
+    Metadata meta;
+    if (!currentMetadata(selection, &meta, selection.isEmpty() ? nullptr : &previous)) {
+        return false;
+    }
+    QList<QByteArray> paths = meta.keys();
+    std::sort(paths.begin(), paths.end());
+    QByteArray note;
+    for (const QByteArray &path : std::as_const(paths)) {
+        note += formatMetadata(path, meta.value(path));
+    }
+    // Stored as a raw blob, so nothing reformats the NUL-separated records
+    const CmdResult blob = git({QStringLiteral("hash-object"), QStringLiteral("-w"), QStringLiteral("--stdin")}, note);
+    // Never replaces an existing note: a checkpoint's permissions are written once, when it is made
+    const CmdResult added = testFailRecord ? CmdResult {}
+                            : blob.ok()    ? git({QStringLiteral("notes"), metadataRef, QStringLiteral("add"),
+                                                  QStringLiteral("-C"), blob.outText(), QStringLiteral("HEAD")})
+                                           : blob;
+    if (!added.ok()) {
+        setError(added);
+        error = tr("The permissions of the files could not be saved with the checkpoint.") + '\n' + error;
+        return false;
+    }
+    return true;
+}
+
+namespace
+{
+// May this process give an entry this owner and group? (root: any; others: their own uid, and
+// groups they belong to)
+bool mayOwn(uint uid)
+{
+    return ::geteuid() == 0 || uid == ::geteuid();
+}
+
+bool mayGroup(uint gid)
+{
+    if (::geteuid() == 0 || gid == ::getegid()) {
+        return true;
+    }
+    gid_t groups[256];
+    const int count = ::getgroups(256, groups);
+    for (int i = 0; i < count; ++i) {
+        if (groups[i] == gid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QByteArray sha1(const QByteArray &data)
+{
+    return QCryptographicHash::hash(data, QCryptographicHash::Sha1);
+}
+
+// SHA-1 of everything an open file holds
+bool hashOpenFile(int fd, QByteArray *digest)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha1);
+    char buffer[65536];
+    for (;;) {
+        const ssize_t n = ::read(fd, buffer, sizeof buffer);
+        if (n < 0) {
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        hash.addData(QByteArrayView(buffer, n));
+    }
+    *digest = hash.result();
+    return true;
+}
+} // namespace
+
+bool Git::applyMetadata(const Checkpoint &target, const QString &safetyId, const QStringList &files, bool whole)
+{
+    if (elevate) {
+        const CmdResult result = Cmd::runHelper(QStringList {QStringLiteral("apply-metadata"), repoDir, workTree,
+                                                             target.id, safetyId,
+                                                             whole ? QStringLiteral("whole") : QStringLiteral("files"),
+                                                             QStringLiteral("--")}
+                                                + files);
+        if (!result.ok()) {
+            setError(result);
+            return false;
+        }
+        return true;
+    }
+    return applyMetadataHere(target.id, safetyId, files, whole);
+}
+
+// The entries of a checkpoint (for a pathspec): type 'f' file, 'l' symlink, 'g' nested repository,
+// with their git object ids
+QHash<QByteArray, char> Git::treeTypes(const QString &id, const QStringList &files, bool *ok,
+                                       QHash<QByteArray, QByteArray> *objects)
+{
+    QStringList args {QStringLiteral("ls-tree"), QStringLiteral("-r"), QStringLiteral("-z"), id, QStringLiteral("--")};
+    const CmdResult result = git(args + files);
+    *ok = result.ok();
+    QHash<QByteArray, char> types;
+    for (const QByteArray &entry : result.out.split('\0')) {
+        const qsizetype tab = entry.indexOf('\t');
+        if (tab > 0) { // "mode type object<TAB>path"
+            const QList<QByteArray> fields = entry.left(tab).split(' ');
+            const QByteArray path = entry.mid(tab + 1);
+            types.insert(path, fields.at(0) == "120000" ? 'l' : fields.at(0) == "160000" ? 'g' : 'f');
+            if (objects && fields.size() == 3) {
+                objects->insert(path, fields.at(2));
+            }
+        }
+    }
+    if (!*ok) {
+        setError(result);
+    }
+    return types;
+}
+
+// What a restore will do to permissions and owners: one plan, used both to check before anything
+// is written and to apply afterwards.
+//  - Restored files and links get the target's recorded metadata; for a target recorded by an older
+//    version (no metadata), what they had before (the safety checkpoint); otherwise none.
+//  - Folders: on a whole restore all of them and the folder itself; otherwise only folders the
+//    restore creates (not folders in the safety checkpoint).
+bool Git::buildPlan(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole,
+                    QList<PlanEntry> *plan)
+{
+    plan->clear();
+    Metadata target;
+    Metadata safety;
+    const MetaStatus targetStatus = readMetadata(targetId, &target);
+    if (targetStatus == MetaStatus::Failed || readMetadata(safetyId, &safety) == MetaStatus::Failed) {
+        return false;
+    }
+    bool ok = false;
+    QHash<QByteArray, QByteArray> objects;
+    const QHash<QByteArray, char> types = treeTypes(targetId, files, &ok, &objects);
+    if (!ok) {
+        return false;
+    }
+    auto recorded = [&](const QByteArray &path, char type, FileMeta *meta) {
+        if (targetStatus == MetaStatus::Ok) {
+            if (!sameType(target, path, type)) {
+                return false;
+            }
+            *meta = target.value(path);
+        } else if (sameType(safety, path, type)) {
+            *meta = safety.value(path);
+        } else {
+            return false;
+        }
+        return true;
+    };
+    QSet<QByteArray> folders;
+    for (auto it = types.cbegin(); it != types.cend(); ++it) {
+        if (it.value() == 'g') {
+            continue;
+        }
+        for (const QByteArray &parent : parents(it.key())) {
+            if (whole || !sameType(safety, parent, 'd')) {
+                folders.insert(parent);
+            }
+        }
+        PlanEntry entry {it.key(), it.value(), {}, objects.value(it.key()), false};
+        entry.hasMeta = recorded(it.key(), it.value(), &entry.wanted);
+        plan->append(entry);
+    }
+    if (whole || !sameType(safety, ".", 'd')) {
+        folders.insert(".");
+    }
+    QList<QByteArray> folderList(folders.cbegin(), folders.cend());
+    std::sort(folderList.begin(), folderList.end(), [](const QByteArray &a, const QByteArray &b) {
+        const int depthA = a == "." ? -1 : int(a.count('/'));
+        const int depthB = b == "." ? -1 : int(b.count('/'));
+        return depthA != depthB ? depthA > depthB : a < b;
+    });
+    for (const QByteArray &folder : std::as_const(folderList)) {
+        PlanEntry entry {folder, 'd', {}, {}, false};
+        entry.hasMeta = recorded(folder, 'd', &entry.wanted);
+        plan->append(entry); // files and links first, then folders deepest first, the folder itself last
+    }
+    return true;
+}
+
+// The mode an entry should end with: files never get set-ID or sticky bits (the check refuses them)
+static uint finalMode(const Git::PlanEntry &entry)
+{
+    return entry.type == 'd' ? (entry.wanted.mode & 07777) : (entry.wanted.mode & 0777);
+}
+
+// ---- The checked plan ---------------------------------------------------------------------------
+// The check writes the plan it verified to a private file in the store: who holds the folder's
+// lock, the restore (target, safety checkpoint, selection), and for every entry what was found on
+// disk (inode identity) and what its contents must be afterwards. Each step needs the plan in the
+// state the previous step left: the restore itself only follows its check, and permissions are
+// only applied after that restore succeeded, by the same lock holder, once. Any failure, and any
+// new check, drops the plan.
+
+
+// Who the restore belongs to: the lock holder the helper verified (its holder process), or this
+// object's current holding of the lock
+QString Git::holderToken() const
+{
+    if (!testLockHolder.isEmpty()) {
+        return testLockHolder;
+    }
+    if (!lockHolder.isEmpty()) {
+        return lockHolder;
+    }
+    return lockDepth > 0 ? acquisition : QString();
+}
+
+// A whole-folder restore names no paths; a restore of files names at least one
+bool Git::validScope(const QStringList &files, bool whole)
+{
+    if (whole != files.isEmpty()) {
+        error = tr("The restore could not be prepared.");
+        return false;
+    }
+    return true;
+}
+
+// The safety checkpoint is still the latest one, and the target is part of the folder's history
+bool Git::restoreInProgress(const QString &targetId, const QString &safetyId)
+{
+    return !safetyId.isEmpty() && headId() == safetyId
+           && git({QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), targetId, QStringLiteral("HEAD")}).ok();
+}
+
+QString Git::planPath() const
+{
+    return repoDir + QStringLiteral("/restore-gui-plan");
+}
+
+bool Git::savePlan(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole,
+                   PlanState state, const QList<PlanEntry> &plan)
+{
+    const QString holder = holderToken();
+    if (holder.isEmpty()) {
+        error = tr("The restore could not be prepared.");
+        return false;
+    }
+    QByteArray data;
+    QDataStream out(&data, QIODevice::WriteOnly);
+    out << QStringLiteral("restore-gui-plan-3") << holder << qint8(state)
+        << qint8(objectHash == QCryptographicHash::Sha256 ? 2 : 1) << targetId << safetyId << files << whole
+        << qint64(plan.size());
+    for (const PlanEntry &entry : plan) {
+        out << entry.path << qint8(entry.type) << entry.hasMeta << entry.wanted.mode << entry.wanted.uid
+            << entry.wanted.gid << qint8(entry.wanted.type) << entry.object << entry.existed << entry.rewritten
+            << quint64(entry.dev) << quint64(entry.ino) << entry.expectBlob << entry.expected;
+    }
+    QSaveFile file(planPath());
+    const mode_t previous = ::umask(077);
+    const bool ok = file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit();
+    ::umask(previous);
+    if (!ok) {
+        error = tr("The restore could not be prepared.");
+    }
+    return ok;
+}
+
+bool Git::loadPlan(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole,
+                   PlanState state, QList<PlanEntry> *plan)
+{
+    plan->clear();
+    // Claimed first: of two attempts only one can rename it, and once read it is gone
+    const QByteArray claimed = QFile::encodeName(planPath() + QStringLiteral(".claimed-") + newAcquisition().mid(5));
+    if (::rename(QFile::encodeName(planPath()).constData(), claimed.constData()) != 0) {
+        error = tr("Only a restore that was checked first can be done.");
+        return false;
+    }
+    const int fd = ::open(claimed.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st {};
+    const bool own = fd >= 0 && ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::geteuid()
+                     && (st.st_mode & 077) == 0;
+    QFile file;
+    const bool read = own && file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle);
+    if (fd >= 0 && !read) {
+        ::close(fd);
+    }
+    const QByteArray data = read ? file.readAll() : QByteArray();
+    file.close();
+    if (::unlink(claimed.constData()) != 0 || !read) {
+        error = tr("Only a restore that was checked first can be done.");
+        return false;
+    }
+    QDataStream in(data);
+    QString magic;
+    QString holder;
+    qint8 planState = 0;
+    qint8 format = 0;
+    QString target;
+    QString safety;
+    QStringList selection;
+    bool scope = false;
+    qint64 count = 0;
+    in >> magic >> holder >> planState >> format >> target >> safety >> selection >> scope >> count;
+    objectHash = format == 2 ? QCryptographicHash::Sha256 : QCryptographicHash::Sha1;
+    const QString me = holderToken();
+    if (magic != QLatin1String("restore-gui-plan-3") || me.isEmpty() || holder != me || planState != qint8(state)
+        || (format != 1 && format != 2)
+        || target != targetId || safety != safetyId || selection != files || scope != whole || count < 0) {
+        error = tr("Permissions can only be applied by a restore that was checked first.");
+        return false;
+    }
+    for (qint64 i = 0; i < count && in.status() == QDataStream::Ok; ++i) {
+        PlanEntry entry;
+        qint8 type = 0;
+        qint8 metaType = 0;
+        quint64 dev = 0;
+        quint64 ino = 0;
+        in >> entry.path >> type >> entry.hasMeta >> entry.wanted.mode >> entry.wanted.uid >> entry.wanted.gid
+            >> metaType >> entry.object >> entry.existed >> entry.rewritten >> dev >> ino >> entry.expectBlob
+            >> entry.expected;
+        entry.type = char(type);
+        entry.wanted.type = char(metaType);
+        entry.dev = dev_t(dev);
+        entry.ino = ino_t(ino);
+        plan->append(entry);
+    }
+    if (in.status() != QDataStream::Ok || plan->size() != count) {
+        error = tr("Permissions can only be applied by a restore that was checked first.");
+        return false;
+    }
+    return true;
+}
+
+bool Git::removePlan()
+{
+    return ::unlink(QFile::encodeName(planPath()).constData()) == 0 || errno == ENOENT;
+}
+
+// Contents check: as a git blob id when git stores the bytes unchanged, otherwise the SHA-1 of the
+// bytes git writes for that path (its content filters applied), read with one git call per file
+bool Git::expectedContents(QList<PlanEntry> *plan)
+{
+    const CmdResult format = git({QStringLiteral("rev-parse"), QStringLiteral("--show-object-format")});
+    if (format.outText() == QLatin1String("sha1")) {
+        objectHash = QCryptographicHash::Sha1;
+    } else if (format.outText() == QLatin1String("sha256")) {
+        objectHash = QCryptographicHash::Sha256;
+    } else {
+        error = tr("The checkpoints of this folder are stored in a format Restore GUI can't check.");
+        return false;
+    }
+    QByteArray request;
+    for (const PlanEntry &entry : std::as_const(*plan)) {
+        if (entry.hasMeta && entry.type == 'f') {
+            request += entry.path + '\0';
+        }
+    }
+    QSet<QByteArray> converted;
+    bool convertAll = false;
+    if (!request.isEmpty()) {
+        const CmdResult attrs = git({QStringLiteral("check-attr"), QStringLiteral("-z"), QStringLiteral("--stdin"),
+                                     QStringLiteral("text"), QStringLiteral("eol"), QStringLiteral("crlf"),
+                                     QStringLiteral("filter"), QStringLiteral("ident"),
+                                     QStringLiteral("working-tree-encoding")},
+                                    request);
+        if (!attrs.ok()) {
+            setError(attrs);
+            return false;
+        }
+        const QList<QByteArray> fields = attrs.out.split('\0'); // path, attribute, value
+        for (qsizetype i = 0; i + 2 < fields.size(); i += 3) {
+            if (fields.at(i + 2) != "unspecified") {
+                converted.insert(fields.at(i));
+            }
+        }
+        for (const QString &key : {QStringLiteral("core.autocrlf"), QStringLiteral("core.eol")}) {
+            const CmdResult value = git({QStringLiteral("config"), QStringLiteral("--get"), key});
+            const QString text = value.outText();
+            convertAll = convertAll || (value.ok() && !text.isEmpty() && text != QLatin1String("false"));
+        }
+    }
+    for (PlanEntry &entry : *plan) {
+        if (!entry.hasMeta || entry.type == 'd') {
+            continue;
+        }
+        if (entry.type == 'l' || (!convertAll && !converted.contains(entry.path))) {
+            entry.expectBlob = true; // the bytes on disk are the blob's: compare blob ids
+            entry.expected = entry.object;
+            continue;
+        }
+        const CmdResult rendered = git({QStringLiteral("cat-file"), QStringLiteral("--filters"),
+                                        QStringLiteral("--path=") + QString::fromUtf8(entry.path),
+                                        QString::fromLatin1(entry.object)});
+        if (!rendered.ok()) {
+            setError(rendered);
+            return false;
+        }
+        entry.expectBlob = false;
+        entry.expected = sha1(rendered.out);
+    }
+    return true;
+}
+
+// Does an opened file (or a link's target) hold what the plan expects?
+static bool holdsExpected(int fd, const Git::PlanEntry &entry, QCryptographicHash::Algorithm objectHash)
+{
+    if (entry.type == 'l') {
+        char target[4096];
+        const ssize_t n = ::readlinkat(fd, "", target, sizeof target);
+        return n >= 0
+               && QCryptographicHash::hash("blob " + QByteArray::number(qint64(n)) + '\0' + QByteArray(target, n),
+                                           objectHash)
+                          .toHex()
+                      == entry.expected;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        return false;
+    }
+    // a blob id (in the store's object format), or our own SHA-1 of the bytes git writes
+    QCryptographicHash hash(entry.expectBlob ? objectHash : QCryptographicHash::Sha1);
+    if (entry.expectBlob) {
+        hash.addData("blob " + QByteArray::number(qint64(st.st_size)) + '\0');
+    }
+    char buffer[65536];
+    qint64 total = 0;
+    for (;;) {
+        const ssize_t n = ::read(fd, buffer, sizeof buffer);
+        if (n < 0) {
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += n;
+        hash.addData(QByteArrayView(buffer, n));
+    }
+    return (!entry.expectBlob || total == st.st_size)
+           && (entry.expectBlob ? hash.result().toHex() == entry.expected : hash.result() == entry.expected);
+}
+
+// After the restore: put the checked plan's metadata on the restored entries. Entries already
+// right are not touched. Existing entries must still be the very objects the check saw; files and
+// links must hold exactly the checkpoint's contents. Owner and group are set before the mode.
+bool Git::applyMetadataHere(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole)
+{
+    warning.clear();
+    if (testFailMetadata) {
+        error = QStringLiteral("test: applying permissions failed");
+        return false;
+    }
+    QList<PlanEntry> plan;
+    const bool inProgress = validScope(files, whole)
+                            && loadPlan(targetId, safetyId, files, whole, PlanState::Restored, &plan) // used once
+                            && restoreInProgress(targetId, safetyId);
+    if (!inProgress) {
+        if (error.isEmpty()) {
+            error = tr("Permissions can only be applied by the restore that is in progress.");
+        }
+        return false;
+    }
+
+    const QByteArray root = QFile::encodeName(workTree);
+    QStringList problems;
+    for (const PlanEntry &entry : std::as_const(plan)) {
+        if (!entry.hasMeta) {
+            continue; // nothing recorded: stays as created (private, owned by whoever restored it)
+        }
+        const uint mode = finalMode(entry);
+        QByteArray leaf;
+        const int dir = entry.path == "." ? -1 : openParent(root, entry.path, &leaf);
+        struct stat st {};
+        const bool found = entry.path == "." ? ::lstat(root.constData(), &st) == 0
+                                             : dir >= 0 && ::fstatat(dir, leaf.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0;
+        const bool rightType = found
+                               && (entry.type == 'd' ? S_ISDIR(st.st_mode)
+                                   : entry.type == 'l' ? S_ISLNK(st.st_mode)
+                                                       : S_ISREG(st.st_mode));
+        // The very object the restore left there (recorded right after git wrote it)
+        const bool sameObject = st.st_dev == entry.dev && st.st_ino == entry.ino;
+        const bool uidRight = st.st_uid == entry.wanted.uid;
+        const bool gidRight = st.st_gid == entry.wanted.gid;
+        const bool modeRight = entry.type == 'l' || (st.st_mode & 07777) == mode;
+        bool done = rightType && sameObject && uidRight && gidRight && modeRight; // already right
+        if (rightType && sameObject && !done) {
+            const int flags = entry.type == 'l'   ? (O_PATH | O_NOFOLLOW | O_CLOEXEC)
+                              : entry.type == 'd' ? (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                                                  : (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            const int fd = entry.path == "." ? ::open(root.constData(), flags) : ::openat(dir, leaf.constData(), flags);
+            struct stat opened {};
+            bool same = fd >= 0 && ::fstat(fd, &opened) == 0 && opened.st_dev == st.st_dev && opened.st_ino == st.st_ino
+                        && (entry.type == 'd' || opened.st_nlink == 1); // no other names share the change
+            if (same && entry.type != 'd') {
+                same = holdsExpected(fd, entry, objectHash);
+            }
+            bool owned = uidRight && gidRight;
+            if (same && !owned) {
+                const uid_t uid = uidRight ? uid_t(-1) : entry.wanted.uid;
+                const gid_t gid = gidRight ? gid_t(-1) : entry.wanted.gid;
+                owned = entry.type == 'l' ? ::fchownat(fd, "", uid, gid, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) == 0
+                                          : ::fchown(fd, uid, gid) == 0;
+            }
+            // (a changed owner clears set-ID bits, so the mode is set again after it)
+            done = same && owned && (entry.type == 'l' || (modeRight && uidRight && gidRight) || ::fchmod(fd, mode) == 0);
+            // What the object really has now (the system may quietly drop a set-group-ID bit)
+            struct stat after {};
+            done = done && ::fstat(fd, &after) == 0 && after.st_uid == entry.wanted.uid
+                   && after.st_gid == entry.wanted.gid && (entry.type == 'l' || (after.st_mode & 07777) == mode);
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+        if (dir >= 0) {
+            ::close(dir);
+        }
+        if (!done) {
+            problems << (entry.path == "." ? workTree : QString::fromUtf8(entry.path));
+        }
+    }
+    if (!problems.isEmpty()) {
+        error = tr("The permissions of some restored files could not be set:") + '\n' + problems.mid(0, 5).join('\n');
+        return false;
+    }
+    return true;
+}
+
+bool Git::checkPrivateCreation(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole)
+{
+    if (elevate) {
+        const CmdResult result = Cmd::runHelper(QStringList {QStringLiteral("check-restore"), repoDir, workTree,
+                                                             targetId, safetyId,
+                                                             whole ? QStringLiteral("whole") : QStringLiteral("files"),
+                                                             QStringLiteral("--")}
+                                                + files);
+        if (!result.ok()) {
+            setError(result);
+            return false;
+        }
+        return true;
+    }
+    return checkPrivateCreationHere(targetId, safetyId, files, whole);
+}
+
+// Before anything is written (also before a deleted folder is recreated), refuse a restore whose
+// plan can't be carried out exactly, then save the plan for the apply:
+// - set-user/group-ID or sticky bits on a file,
+// - for each entry, each change it needs, checked on its own: a different owner (root only), a
+//   different group (a group the process belongs to, on an entry it owns), a different mode (on an
+//   entry it owns), and reading an existing file to verify it,
+// - anything created in a folder with a default ACL (the ACL, not the private umask, would decide
+//   who can read or write it until its permissions are set), or whose ACL can't be read,
+// - contents that can't be rendered for verifying.
+bool Git::checkPrivateCreationHere(const QString &targetId, const QString &safetyId, const QStringList &files,
+                                   bool whole)
+{
+    if (!validScope(files, whole)) {
+        return false;
+    }
+    if (!removePlan() || holderToken().isEmpty() || !restoreInProgress(targetId, safetyId)) {
+        error = tr("The restore could not be prepared.");
+        return false;
+    }
+    // Rules for how files are stored (.gitattributes) decide what git writes, and so what the
+    // restored files are checked against: a restore that changes them is refused. For a deleted
+    // folder, every rule file of the checkpoint would be created.
+    {
+        QList<QByteArray> touched;
+        if (folderExists()) {
+            QStringList args {QStringLiteral("diff"), QStringLiteral("--cached"), QStringLiteral("--name-only"),
+                              QStringLiteral("-z"), QStringLiteral("--no-renames"), targetId, QStringLiteral("--")};
+            const CmdResult rules = git(args + files);
+            if (!rules.ok()) {
+                setError(rules);
+                return false;
+            }
+            touched = rules.out.split('\0');
+        } else {
+            bool ok = false;
+            touched = treeTypes(targetId, files, &ok).keys();
+            if (!ok) {
+                return false;
+            }
+        }
+        QStringList changedRules;
+        for (const QByteArray &path : std::as_const(touched)) {
+            if (path == ".gitattributes" || path.endsWith("/.gitattributes")) {
+                changedRules << QString::fromUtf8(path);
+            }
+        }
+        if (!changedRules.isEmpty()) {
+            error = tr("Nothing was restored, because the restore would change git's rules for storing files "
+                       "(.gitattributes). Restore the other files without them:")
+                    + '\n' + changedRules.mid(0, 5).join('\n');
+            return false;
+        }
+    }
+    QList<PlanEntry> plan;
+    if (!buildPlan(targetId, safetyId, files, whole, &plan) || !expectedContents(&plan)) {
+        return false;
+    }
+    // Where the store says symlinks aren't supported, git writes a link as a small file instead
+    const CmdResult symlinks = git({QStringLiteral("config"), QStringLiteral("--type=bool"), QStringLiteral("--get"),
+                                    QStringLiteral("core.symlinks")});
+    if (!symlinks.ok() && symlinks.exitCode != 1) { // 1: not set (links are made)
+        setError(symlinks);
+        return false;
+    }
+    const bool makesLinks = symlinks.outText() != QLatin1String("false");
+    // Which restored files git will rewrite (contents differ from the target's, or missing)
+    QSet<QByteArray> rewritten;
+    if (folderExists()) {
+        QStringList args {QStringLiteral("diff"), QStringLiteral("--name-only"), QStringLiteral("-z"),
+                          QStringLiteral("--no-renames"), targetId, QStringLiteral("--")};
+        const CmdResult diff = git(args + files);
+        if (!diff.ok()) {
+            setError(diff);
+            return false;
+        }
+        for (const QByteArray &path : diff.out.split('\0')) {
+            rewritten.insert(path);
+        }
+    }
+    const QByteArray root = QFile::encodeName(workTree);
+    QHash<QByteArray, int> aclCache; // 1 has a default ACL, 0 none, -1 couldn't tell
+    auto defaultAcl = [&](const QByteArray &absolute) {
+        if (!aclCache.contains(absolute)) {
+            int state = 0;
+            if (::lgetxattr(absolute.constData(), "system.posix_acl_default", nullptr, 0) > 0) {
+                state = 1;
+            } else if (errno != ENODATA && errno != ENOTSUP && errno != EOPNOTSUPP) {
+                state = -1;
+            }
+            aclCache.insert(absolute, state);
+        }
+        return aclCache.value(absolute);
+    };
+    // The folder an entry is created in: the deepest existing real folder on its way (an existing
+    // file or symlink is replaced by a folder made in its parent); for a deleted protected folder,
+    // the deepest existing folder above it
+    auto creationParent = [&](const QByteArray &path) {
+        struct stat st {};
+        if (::lstat(root.constData(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+            return QFile::encodeName(existingAncestor(workTree));
+        }
+        QByteArray parent = root;
+        for (const QByteArray &folder : parents(path)) {
+            if (::lstat((root + '/' + folder).constData(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+                break;
+            }
+            parent = root + '/' + folder;
+        }
+        return parent;
+    };
+
+    QStringList refused;
+    auto refuse = [&](const PlanEntry &entry, const QString &why) {
+        refused << why.arg(entry.path == "." ? workTree : QString::fromUtf8(entry.path));
+    };
+    const uid_t me = ::geteuid();
+    for (PlanEntry &entry : plan) {
+        struct stat st {};
+        QByteArray leaf;
+        const int dir = entry.path == "." ? -1 : openParent(root, entry.path, &leaf);
+        const bool exists = entry.path == "." ? ::lstat(root.constData(), &st) == 0
+                                              : dir >= 0 && ::fstatat(dir, leaf.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0;
+        if (dir >= 0) {
+            ::close(dir);
+        }
+        entry.existed = exists && (entry.type == 'd' ? S_ISDIR(st.st_mode)
+                                   : entry.type == 'l' ? S_ISLNK(st.st_mode)
+                                                       : S_ISREG(st.st_mode));
+        entry.rewritten = entry.type != 'd' && (!entry.existed || rewritten.contains(entry.path));
+        entry.dev = st.st_dev;
+        entry.ino = st.st_ino;
+        const bool created = entry.type == 'd' ? !entry.existed : entry.rewritten;
+        if (created && entry.type == 'l' && !makesLinks) {
+            refuse(entry, tr("%1: is a symbolic link, which this checkpoint store would restore as a plain file"));
+            continue;
+        }
+        if (created) {
+            const int acl = defaultAcl(entry.path == "." ? creationParent(".") : creationParent(entry.path));
+            if (acl != 0) {
+                refuse(entry, acl < 0 ? tr("%1: its folder's access rules could not be read")
+                                      : tr("%1: its folder gives new files extra access (a default ACL)"));
+                continue;
+            }
+        }
+        if (!entry.hasMeta) {
+            continue;
+        }
+        if (entry.type == 'f' && (entry.wanted.mode & 07000)) {
+            refuse(entry, tr("%1: special permissions (set-ID or sticky) can't be restored on a file"));
+            continue;
+        }
+        // Who owns it when the permissions are applied: this process for anything (re)created
+        const uid_t owner = created ? me : st.st_uid;
+        const gid_t group = created ? ::getegid() : st.st_gid;
+        const bool uidChange = owner != entry.wanted.uid;
+        const bool gidChange = group != entry.wanted.gid;
+        const bool modeChange = created || (entry.type != 'l' && (st.st_mode & 07777) != finalMode(entry));
+        if (uidChange && me != 0) {
+            refuse(entry, tr("%1: its owner can't be restored"));
+        } else if (gidChange && (!mayGroup(entry.wanted.gid) || (me != 0 && owner != me))) {
+            refuse(entry, tr("%1: its group can't be restored"));
+        } else if (modeChange && entry.type != 'l' && me != 0 && entry.wanted.uid != me) {
+            refuse(entry, tr("%1: its permissions can't be changed"));
+        } else if (modeChange && entry.type == 'd' && (entry.wanted.mode & S_ISGID) && !mayGroup(entry.wanted.gid)) {
+            // only a member of the folder's group can set it (otherwise the system silently drops it)
+            refuse(entry, tr("%1: its group can't be restored"));
+        } else if (!created && entry.type != 'd' && (uidChange || gidChange || modeChange) && st.st_nlink != 1) {
+            // other names (hard links) for the same file would get the same owner and permissions
+            refuse(entry, tr("%1: has other names (hard links), so its permissions can't be changed on their own"));
+        } else if (!created && entry.type != 'd' && (uidChange || gidChange || modeChange)
+                   && !checkUnchanged(&entry, st)) {
+            // git leaves it in place: what it holds now must be the checkpoint's contents
+            refuse(entry, tr("%1: can't be checked before its permissions are changed"));
+        } else if (!created && entry.type == 'd' && (uidChange || gidChange || modeChange) && me != 0
+                   && ::access((entry.path == "." ? root : root + '/' + entry.path).constData(), R_OK | X_OK) != 0) {
+            refuse(entry, tr("%1: its permissions can't be changed"));
+        }
+    }
+    if (!refused.isEmpty()) {
+        error = tr("Nothing was restored, because some files could not be put back exactly as they were:")
+                + '\n' + refused.mid(0, 5).join('\n');
+        return false;
+    }
+    return savePlan(targetId, safetyId, files, whole, PlanState::Checked, plan);
+}
+
+// For a file or link git will leave in place: does it hold the checkpoint's contents? Its bytes are
+// read through the opened object (the one the check found); when git converts this path's
+// contents, they must clean to the checkpoint's blob, and then exactly these bytes are expected.
+bool Git::checkUnchanged(PlanEntry *entry, const struct stat &found)
+{
+    QByteArray leaf;
+    const QByteArray root = QFile::encodeName(workTree);
+    const int dir = openParent(root, entry->path, &leaf);
+    const int fd = dir < 0 ? -1
+                           : ::openat(dir, leaf.constData(),
+                                      entry->type == 'l' ? (O_PATH | O_NOFOLLOW | O_CLOEXEC)
+                                                         : (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    if (dir >= 0) {
+        ::close(dir);
+    }
+    struct stat st {};
+    bool ok = fd >= 0 && ::fstat(fd, &st) == 0 && st.st_dev == found.st_dev && st.st_ino == found.st_ino
+              && st.st_nlink == 1;
+    if (ok && (entry->type == 'l' || entry->expectBlob)) {
+        ok = holdsExpected(fd, *entry, objectHash);
+    } else if (ok) {
+        QByteArray bytes;
+        char buffer[65536];
+        for (;;) {
+            const ssize_t n = ::read(fd, buffer, sizeof buffer);
+            if (n <= 0) {
+                ok = n == 0;
+                break;
+            }
+            bytes.append(buffer, n);
+        }
+        if (ok) {
+            const CmdResult cleaned = git({QStringLiteral("hash-object"), QStringLiteral("--stdin"),
+                                           QStringLiteral("--path=") + QString::fromUtf8(entry->path)},
+                                          bytes);
+            ok = cleaned.ok() && cleaned.out.trimmed() == entry->object;
+            entry->expected = sha1(bytes);
+        }
+    }
+    if (fd >= 0) {
+        ::close(fd);
+    }
+    return ok;
+}
+
+bool Git::restoreCheckout(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole)
+{
+    if (elevate) {
+        const CmdResult result = Cmd::runHelper(QStringList {QStringLiteral("restore"), repoDir, workTree, targetId,
+                                                             safetyId,
+                                                             whole ? QStringLiteral("whole") : QStringLiteral("files"),
+                                                             QStringLiteral("--")}
+                                                + files);
+        if (!result.ok()) {
+            setError(result);
+            return false;
+        }
+        return true;
+    }
+    return restoreCheckoutHere(targetId, safetyId, files, whole);
+}
+
+// The restore itself (git writes the checkpoint's files, private at first): only the one the check
+// just approved, by the same lock holder. On success the plan is kept for applying permissions;
+// otherwise it is dropped.
+bool Git::restoreCheckoutHere(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole)
+{
+    QList<PlanEntry> plan;
+    const bool checked = validScope(files, whole)
+                         && loadPlan(targetId, safetyId, files, whole, PlanState::Checked, &plan) // used once
+                         && restoreInProgress(targetId, safetyId);
+    if (!checked) {
+        error = tr("Only a restore that was checked first can be done.");
+        return false;
+    }
+    QStringList args {QStringLiteral("restore"), QStringLiteral("--source=") + targetId, QStringLiteral("--staged"),
+                      QStringLiteral("--worktree"), QStringLiteral("--")};
+    args += whole ? QStringList {QStringLiteral(".")} : files; // files the checkpoint lacks are removed
+    const CmdResult restored = privately([&] { return git(args); });
+    if (!restored.ok()) {
+        setError(restored);
+        return false;
+    }
+    // What git left, by identity: permissions are only ever given to these objects. Entries the
+    // check found and git keeps must still be those; everything must be there, of its type.
+    const QByteArray root = QFile::encodeName(workTree);
+    QStringList problems;
+    for (PlanEntry &entry : plan) {
+        if (!entry.hasMeta) {
+            continue;
+        }
+        QByteArray leaf;
+        const int dir = entry.path == "." ? -1 : openParent(root, entry.path, &leaf);
+        struct stat st {};
+        const bool found = entry.path == "." ? ::lstat(root.constData(), &st) == 0
+                                             : dir >= 0 && ::fstatat(dir, leaf.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0;
+        if (dir >= 0) {
+            ::close(dir);
+        }
+        const bool rightType = found
+                               && (entry.type == 'd' ? S_ISDIR(st.st_mode)
+                                   : entry.type == 'l' ? S_ISLNK(st.st_mode)
+                                                       : S_ISREG(st.st_mode));
+        // Entries the plan expects git to keep must still be the objects the check verified
+        const bool kept = entry.existed && (entry.type == 'd' || !entry.rewritten);
+        if (!rightType || (kept && (st.st_dev != entry.dev || st.st_ino != entry.ino))) {
+            problems << (entry.path == "." ? workTree : QString::fromUtf8(entry.path));
+            continue;
+        }
+        entry.dev = st.st_dev;
+        entry.ino = st.st_ino;
+    }
+    if (!problems.isEmpty()) {
+        error = tr("The permissions of some restored files could not be set:") + '\n' + problems.mid(0, 5).join('\n');
+        return false;
+    }
+    return savePlan(targetId, safetyId, files, whole, PlanState::Restored, plan);
 }
 
 bool Git::deleteAllCheckpoints()

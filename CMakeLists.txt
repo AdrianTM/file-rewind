@@ -178,7 +178,9 @@ if(BUILD_TESTING)
     add_executable(test_git tests/test_git.cpp src/git.cpp src/cmd.cpp src/schedule.cpp)
     target_include_directories(test_git PRIVATE src)
     target_compile_definitions(test_git PRIVATE HELPER_PATH="${CMAKE_SOURCE_DIR}/scripts/helper"
-                                                SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+                                                SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+                                                RESTORE_GUI_BINARY="$<TARGET_FILE:restore-gui>")
+    add_dependencies(test_git restore-gui)
     target_link_libraries(test_git Qt6::Core Qt6::Test)
     add_test(NAME test_git COMMAND test_git)
 endif()
