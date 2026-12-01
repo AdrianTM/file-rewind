@@ -7,6 +7,7 @@
 # * builds every command itself:
 # *
 # *   git      STORE FOLDER SUBCOMMAND [OPTIONS...] [-- PATHS...]
+# *   folder-state STORE FOLDER          directory (central or in-folder store), or missing
 # *   probe    STORE FOLDER RELPATH...   type of each path (never through a symlink)
 # *   walk     STORE FOLDER RELPATH      everything inside a folder
 # *   init     STORE FOLDER              create a new store (ignore rules on stdin)
@@ -393,6 +394,37 @@ op_compare() (
     fi
 )
 
+entry_type() {
+    local result
+    if result=$(stat -c %F -- "$1" 2>&1); then
+        printf '%s' "$result"
+    elif [[ $result == *": No such file or directory" || $result == *": Not a directory" ]]; then
+        printf missing
+    else
+        printf '%s\n' "$result" >&2
+        return 1
+    fi
+}
+
+op_folder_state() {
+    (($# == 2)) || die "usage"
+    select_repository "$1" "$2"
+    # Also works before the first checkpoint. Only inspect the folder and the fixed legacy store name.
+    local kind
+    kind=$(entry_type "$FOLDER") || die "cannot inspect the folder"
+    case $kind in
+    missing) echo missing ;;
+    directory)
+        kind=$(entry_type "$FOLDER/.git") || die "cannot inspect the folder"
+        case $kind in
+        directory) echo in-folder ;;
+        'symbolic link') die "cannot safely inspect the in-folder checkpoint store" ;;
+        *) echo central ;;
+        esac ;;
+    *) die "the path is not a folder" ;;
+    esac
+}
+
 op_probe() {
     (($# >= 3)) || die "usage"
     select_repository "$1" "$2"
@@ -761,6 +793,7 @@ shift
 case $operation in
 git) op_git "$@" ;;
 compare) op_compare "$@" ;;
+folder-state) op_folder_state "$@" ;;
 probe) op_probe "$@" ;;
 walk) op_walk "$@" ;;
 init) op_init "$@" ;;

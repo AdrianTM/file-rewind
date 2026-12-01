@@ -120,7 +120,10 @@ public:
     [[nodiscard]] QString gitDir() const { return repoDir; }
     [[nodiscard]] Storage storage() const { return storageMode; }
     [[nodiscard]] bool needsElevation() const { return elevate; }
-    [[nodiscard]] bool folderExists() const;
+    enum class Presence { Present, Missing, Unavailable };
+    [[nodiscard]] static Presence localFolderState(const QString &path, QString *problem = nullptr);
+    [[nodiscard]] Presence folderState(); // reports inspection failures in lastError()
+    [[nodiscard]] QHash<QString, Presence> fileStates(const QStringList &paths);
     [[nodiscard]] QString lastError() const { return error; }
     [[nodiscard]] QString lastWarning() const { return warning; } // e.g. owners a restore did not set
     [[nodiscard]] bool lastAuthCancelled() const { return authCancelled; }
@@ -190,6 +193,7 @@ private:
     QString repoDir;
     Storage storageMode {Storage::Central};
     bool elevate {false};
+    bool storeNeedsInspection {false}; // the GUI could not see whether the folder has a legacy store
     QString error;
     QString warning;
     QString untrusted; // why root must not use this folder's checkpoints

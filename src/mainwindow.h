@@ -64,6 +64,7 @@ private:
     enum Page { WelcomePage, UnprotectedPage, HistoryPage };
 
     Git git;
+    Git::Presence folderState {Git::Presence::Unavailable}; // snapshot for the current display
     QList<Checkpoint> checkpointList;
     ChangeScan unsaved;
     QList<FileChange> shownChanges;

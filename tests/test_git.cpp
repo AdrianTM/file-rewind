@@ -860,6 +860,74 @@ private slots:
                                   | QFileDevice::ReadOther | QFileDevice::ExeOther);
     }
 
+    void inspectSystemFolder_data()
+    {
+        QTest::addColumn<bool>("legacy");
+        QTest::newRow("central") << false;
+        QTest::newRow("legacy") << true;
+    }
+
+    void inspectSystemFolder()
+    {
+        QFETCH(bool, legacy);
+        QTemporaryDir root, parent;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        const QString folder = parent.filePath("work");
+        QVERIFY(QDir().mkdir(folder));
+        if (legacy) {
+            initRepo(folder);
+        }
+        writeFile(folder + "/notes", "one");
+        const auto reopen = qScopeGuard([&] { setMode(parent.path(), 0700); });
+        setMode(parent.path(), 0000);
+        QCOMPARE(Git::localFolderState(folder), Git::Presence::Unavailable);
+        Git git(folder);
+        // Even the test helper cannot enter this parent. Inspection must fail without declaring deletions.
+        QCOMPARE(git.folderState(), Git::Presence::Unavailable);
+        QVERIFY(git.lastError().contains("Permission denied"));
+        QVERIFY(!git.changesSince("HEAD").ok());
+        QCOMPARE(git.createCheckpoint("denied"), Git::Result::Failed);
+        QVERIFY(git.lastError().contains("could not be checked"));
+
+        // Simulate the access that pkexec grants, only inside this fixture: each operation starts with
+        // the parent closed to the GUI and the test helper opens it when first invoked.
+        const EnvOverride testParent("RESTORE_TEST_PARENT", QFile::encodeName(parent.path()));
+        const EnvOverride testHelper("RESTORE_TEST_HELPER", HELPER_PATH);
+        const QString wrapper = root.filePath("inspect-helper");
+        writeFile(wrapper, "chmod 0700 -- \"$RESTORE_TEST_PARENT\" || exit 3\n"
+                           "exec /bin/bash \"$RESTORE_TEST_HELPER\" \"$@\"\n");
+        Cmd::setHelperForTesting(wrapper);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(git.storage(), legacy ? Git::Storage::InFolder : Git::Storage::Central);
+        const Checkpoint one = git.checkpoints().first();
+        setMode(parent.path(), 0000);
+        const auto files = git.fileStates({"notes", "missing"});
+        QCOMPARE(files.value("notes"), Git::Presence::Present);
+        QCOMPARE(files.value("missing"), Git::Presence::Missing);
+        writeFile(folder + "/notes", "two");
+        setMode(parent.path(), 0000);
+        const ChangeScan scan = git.changesSince(one.id);
+        QVERIFY2(scan.ok(), qPrintable(scan.error));
+        QCOMPARE(scan.changes.size(), 1);
+        QCOMPARE(scan.changes.first().kind, FileChange::Kind::Modified);
+        QCOMPARE(scan.changes.first().path, QString("notes"));
+        setMode(parent.path(), 0000);
+        QVERIFY2(git.restoreFolder(one), qPrintable(git.lastError()));
+        QCOMPARE(readFile(folder + "/notes"), QByteArray("one"));
+
+        QVERIFY(QDir().rename(folder, parent.filePath("moved")));
+        setMode(parent.path(), 0000);
+        QCOMPARE(git.folderState(), Git::Presence::Missing);
+        if (!legacy) { // the central store survives moving the folder
+            const ChangeScan missing = git.changesSince(one.id);
+            QVERIFY2(missing.ok(), qPrintable(missing.error));
+            QCOMPARE(missing.changes.size(), 1);
+            QCOMPARE(missing.changes.first().kind, FileChange::Kind::Deleted);
+        }
+    }
+
     void systemFolderWorksThroughHelper()
     {
         QTemporaryDir root;

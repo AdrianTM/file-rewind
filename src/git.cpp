@@ -468,6 +468,7 @@ QString Git::folderEligibilityError(const QString &folder)
 void Git::setFolder(const QString &folder)
 {
     error.clear();
+    authCancelled = false;
     QFileInfo info(folder);
     workTree = folder.isEmpty() ? QString() : resolvedFolder(folder);
     // As root, the folder must be named by its real path: a symlink (for example a folder that was
@@ -475,7 +476,10 @@ void Git::setFolder(const QString &folder)
     suppliedPath = QDir::cleanPath(info.absoluteFilePath());
 
     // Folders with checkpoints from older versions keep them inside the folder
-    if (QFileInfo(workTree + QStringLiteral("/.git")).isDir()) {
+    struct stat legacy {};
+    const int lookup = ::stat(QFile::encodeName(workTree + QStringLiteral("/.git")).constData(), &legacy);
+    storeNeedsInspection = lookup < 0 && (errno == EACCES || errno == EPERM);
+    if (lookup == 0 && S_ISDIR(legacy.st_mode)) {
         storageMode = Storage::InFolder;
         repoDir = workTree + QStringLiteral("/.git");
         elevate = !Cmd::isRoot() && !QFileInfo(workTree).isWritable();
@@ -497,9 +501,76 @@ void Git::setFolder(const QString &folder)
     checkRootTrust();
 }
 
-bool Git::folderExists() const
+Git::Presence Git::folderState()
 {
-    return QFileInfo(workTree).isDir();
+    if (elevate) {
+        const CmdResult result = Cmd::runHelper({QStringLiteral("folder-state"), repoDir, workTree});
+        if (result.ok() && result.out == "missing\n") {
+            authCancelled = false;
+            storeNeedsInspection = false;
+            return Presence::Missing;
+        }
+        if (result.ok() && (result.out == "central\n" || result.out == "in-folder\n")) {
+            if (storeNeedsInspection && result.out == "in-folder\n") {
+                storageMode = Storage::InFolder;
+                repoDir = workTree + QStringLiteral("/.git");
+            }
+            storeNeedsInspection = false;
+            authCancelled = false;
+            return Presence::Present;
+        }
+        setError(result);
+        error = tr("The folder %1 could not be checked.").arg(workTree) + ' ' + error;
+        return Presence::Unavailable;
+    }
+    return localFolderState(workTree, &error);
+}
+
+// Listing a menu or resolving a startup argument must not prompt for each candidate.
+Git::Presence Git::localFolderState(const QString &path, QString *problem)
+{
+    struct stat st {};
+    if (::stat(QFile::encodeName(path).constData(), &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            return Presence::Present;
+        }
+        if (problem) {
+            *problem = tr("%1 is not a folder.").arg(path);
+        }
+    } else if (errno == ENOENT || errno == ENOTDIR) {
+        return Presence::Missing;
+    } else if (problem) {
+        const QString reason = QString::fromLocal8Bit(std::strerror(errno));
+        *problem = tr("The folder %1 could not be checked.").arg(path) + ' ' + reason;
+    }
+    return Presence::Unavailable;
+}
+
+QHash<QString, Git::Presence> Git::fileStates(const QStringList &paths)
+{
+    QHash<QString, Presence> states;
+    QList<QByteArray> inaccessible;
+    for (const QString &path : paths) {
+        struct stat st {};
+        if (::lstat(QFile::encodeName(workTree + '/' + path).constData(), &st) == 0) {
+            states.insert(path, Presence::Present);
+        } else if (errno == ENOENT || errno == ENOTDIR) {
+            states.insert(path, Presence::Missing);
+        } else {
+            states.insert(path, Presence::Unavailable);
+            if (elevate) {
+                inaccessible << path.toUtf8();
+            }
+        }
+    }
+    QHash<QByteArray, char> types;
+    const bool complete = probePaths(inaccessible, &types);
+    for (const QByteArray &path : std::as_const(inaccessible)) {
+        if (types.contains(path) || complete) {
+            states.insert(QString::fromUtf8(path), types.contains(path) ? Presence::Present : Presence::Missing);
+        }
+    }
+    return states;
 }
 
 CmdResult Git::git(const QStringList &args, const QByteArray &input, const QString &temporaryIndex, bool appendInputPaths)
@@ -516,6 +587,13 @@ CmdResult Git::git(const QStringList &args, const QByteArray &input, const QStri
     if (elevate) {
         // The helper adds the same fixed options itself and only allows the subcommands
         // and options this class uses
+        if (storeNeedsInspection && folderState() == Presence::Unavailable) {
+            CmdResult refused;
+            refused.exitCode = 1;
+            refused.err = error.toUtf8();
+            refused.authCancelled = authCancelled;
+            return refused;
+        }
         const CmdResult result
             = Cmd::runHelper(QStringList {QStringLiteral("git"), repoDir, workTree} + args, input);
         authCancelled = result.authCancelled;
@@ -538,7 +616,14 @@ CmdResult Git::git(const QStringList &args, const QByteArray &input, const QStri
         fullArgs << QStringLiteral("-c") << QStringLiteral("core.splitIndex=false")
                  << QStringLiteral("-c") << QStringLiteral("core.sparseCheckout=false");
     }
-    if (folderExists()) {
+    const Presence state = folderState();
+    if (state == Presence::Unavailable) {
+        CmdResult refused;
+        refused.exitCode = 1;
+        refused.err = error.toUtf8();
+        return refused;
+    }
+    if (state == Presence::Present) {
         fullArgs << QStringLiteral("--work-tree=") + workTree;
     } else {
         // A deleted folder: only commands that don't touch a work tree. git rejects a missing work
@@ -572,7 +657,7 @@ CmdResult Git::git(const QStringList &args, const QByteArray &input, const QStri
         // A personal global ignore list must not silently leave files out of checkpoints
         fullArgs << QStringLiteral("-c") << QStringLiteral("core.excludesFile=/dev/null");
     }
-    if (folderExists()) {
+    if (state == Presence::Present) {
         fullArgs << QStringLiteral("-C") << workTree;
     }
     fullArgs += args;
@@ -939,14 +1024,11 @@ ChangeScan Git::changesSince(const QString &id)
         return {{}, error.isEmpty() ? tr("The changes could not be checked.") : error, {}};
     };
     QList<FileChange> changes;
-    if (!folderExists()) {
-        // A missing work tree accounts for every saved path at once. Failure to
-        // inspect the work tree itself cannot establish that its contents are gone.
-        struct stat st {};
-        if (::lstat(QFile::encodeName(workTree).constData(), &st) < 0 && errno != ENOENT && errno != ENOTDIR) {
-            const QString reason = QString::fromLocal8Bit(std::strerror(errno));
-            return {{}, tr("The folder could not be checked.") + ' ' + reason, {}};
-        }
+    const Presence state = folderState();
+    if (state == Presence::Unavailable) {
+        return failure();
+    }
+    if (state == Presence::Missing) {
         const CmdResult result = git({QStringLiteral("ls-tree"), QStringLiteral("-r"), QStringLiteral("-z"),
                                       QStringLiteral("--name-only"), id});
         if (!result.ok()) {
@@ -1652,7 +1734,11 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
     if (!error.isEmpty()) {
         return Result::Failed;
     }
-    if (!folderExists()) {
+    const Presence state = folderState();
+    if (state == Presence::Unavailable) {
+        return Result::Failed;
+    }
+    if (state == Presence::Missing) {
         error = tr("The folder %1 does not exist.").arg(workTree);
         return Result::Failed;
     }
@@ -1914,10 +2000,11 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
     if (!lock.locked) {
         return false;
     }
-    if (folderExists() && !checkNestedProjects(target, {})) {
+    const Presence state = folderState();
+    if (state == Presence::Unavailable || (state == Presence::Present && !checkNestedProjects(target, {}))) {
         return false;
     }
-    if (!folderExists()) {
+    if (state == Presence::Missing) {
         // The folder was deleted or moved: recreate it so the checkpoint can be put back, but only
         // after checking (against the latest checkpoint) that the restore can be done exactly
         if (!checkPrivateCreation(target.id, headId(), {}, true)) {
@@ -2016,7 +2103,11 @@ bool Git::stageRestoreCollisions(const Checkpoint &target, const QStringList &fi
 
     QSet<QByteArray> blockers;
     QSet<QByteArray> existing; // non-folders the restore will overwrite or delete
-    if (folderExists()) {
+    const Presence state = folderState();
+    if (state == Presence::Unavailable) {
+        return false;
+    }
+    if (state == Presence::Present) {
         // Folders first, shallowest first: nothing below a file or symlink is ever looked at
         // (find would otherwise resolve a symlink in the middle of a path)
         QMap<int, QList<QByteArray>> byDepth;
@@ -2191,7 +2282,8 @@ bool Git::probePaths(const QList<QByteArray> &paths, QHash<QByteArray, char> *ty
             relative << QString::fromUtf8(path);
         }
         const CmdResult result = findProbe(relative);
-        if (result.authCancelled) {
+        if (result.authCancelled || (result.exitCode != 0 && result.exitCode != 1)
+            || (result.exitCode == 1 && result.err.isEmpty())) {
             setError(result);
             return false;
         }
@@ -2461,8 +2553,9 @@ int openParent(const QByteArray &root, const QByteArray &rel, QByteArray *leaf, 
 bool Git::scanMetadata(Metadata *out)
 {
     out->clear();
-    if (!folderExists()) {
-        return true;
+    const Presence state = folderState();
+    if (state != Presence::Present) {
+        return state == Presence::Missing;
     }
     CmdResult result;
     if (elevate) {
@@ -2489,8 +2582,12 @@ bool Git::scanMetadata(Metadata *out)
 // still lets them be seen), never through a symlink
 bool Git::statPaths(const QList<QByteArray> &paths, Metadata *out)
 {
-    if (paths.isEmpty() || !folderExists()) {
+    if (paths.isEmpty()) {
         return true;
+    }
+    const Presence state = folderState();
+    if (state != Presence::Present) {
+        return state == Presence::Missing;
     }
     if (elevate) {
         QStringList args {QStringLiteral("metadata"), repoDir, workTree, QStringLiteral("--")};
@@ -3252,12 +3349,16 @@ bool Git::checkPrivateCreationHere(const QString &targetId, const QString &safet
         error = tr("The restore could not be prepared.");
         return false;
     }
+    const Presence state = folderState();
+    if (state == Presence::Unavailable) {
+        return false;
+    }
     // Rules for how files are stored (.gitattributes) decide what git writes, and so what the
     // restored files are checked against: a restore that changes them is refused. For a deleted
     // folder, every rule file of the checkpoint would be created.
     {
         QList<QByteArray> touched;
-        if (folderExists()) {
+        if (state == Presence::Present) {
             QStringList args {QStringLiteral("diff"), QStringLiteral("--cached"), QStringLiteral("--name-only"),
                               QStringLiteral("-z"), QStringLiteral("--no-renames"), targetId, QStringLiteral("--")};
             const CmdResult rules = git(args + files);
@@ -3300,7 +3401,7 @@ bool Git::checkPrivateCreationHere(const QString &targetId, const QString &safet
     const bool makesLinks = symlinks.outText() != QLatin1String("false");
     // Which restored files git will rewrite (contents differ from the target's, or missing)
     QSet<QByteArray> rewritten;
-    if (folderExists()) {
+    if (state == Presence::Present) {
         QStringList args {QStringLiteral("diff"), QStringLiteral("--name-only"), QStringLiteral("-z"),
                           QStringLiteral("--no-renames"), targetId, QStringLiteral("--")};
         const CmdResult diff = git(args + files);
@@ -3650,6 +3751,10 @@ Git::Result Git::autoCheckpoint(const QString &folder, const QString &store, QSt
         return Result::Failed;
     }
     Git git(folder);
+    if (git.elevate && git.storeNeedsInspection && git.folderState() == Presence::Unavailable) {
+        *message = git.lastError();
+        return Result::Failed;
+    }
     if (!store.isEmpty() && git.gitDir() != store) {
         *message = tr("The folder %1 no longer uses the checkpoints the job was made for.").arg(folder);
         return Result::Failed;
@@ -3661,10 +3766,6 @@ Git::Result Git::autoCheckpoint(const QString &folder, const QString &store, QSt
             return Result::Failed;
         }
         git.requireExistingStore = true;
-    }
-    if (!git.folderExists()) {
-        *message = tr("The folder %1 does not exist.").arg(folder);
-        return Result::Failed;
     }
     const Result result = git.createCheckpoint(tr("Automatic checkpoint"), Checkpoint::Kind::Scheduled);
     // What went wrong, or what was left out (unreadable files and folders, separate projects)

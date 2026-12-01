@@ -102,7 +102,7 @@ QList<Reminder::StaleFolder> Reminder::findStaleFolders()
             continue;
         }
         Git git(folder);
-        if (git.needsElevation() || !git.folderExists() || !git.isProtected()) {
+        if (git.needsElevation() || git.folderState() != Git::Presence::Present || !git.isProtected()) {
             continue;
         }
         const QList<Checkpoint> checkpoints = git.checkpoints();

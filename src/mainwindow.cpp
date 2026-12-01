@@ -630,7 +630,8 @@ bool MainWindow::openFolder(const QString &path, FolderSource source)
             }
         }
     }
-    if (source != FolderSource::Choice && !QFileInfo(folder).isDir() && !Git(folder).isProtected()) {
+    if (source != FolderSource::Choice && Git::localFolderState(folder) == Git::Presence::Missing
+        && !Git(folder).isProtected()) {
         return false;
     }
     notification->clear();
@@ -675,7 +676,24 @@ void MainWindow::refresh()
         return;
     }
     const QString selectedId = nowSelected() ? QString() : (targetCheckpoint() ? targetCheckpoint()->id : QString());
+    if (lastRefresh.isValid() && folderState == Git::Presence::Unavailable) {
+        notification->clear(); // retrying the inspection that produced this notice
+    }
     setBusy(true, false);
+    folderState = git.folderState();
+    if (folderState == Git::Presence::Unavailable) {
+        setBusy(false, false);
+        lastRefresh = QDateTime::currentDateTime();
+        checkpointList.clear();
+        scheduleBox->hide();
+        pages->setCurrentIndex(UnprotectedPage);
+        labelUnprotectedTitle->setText(tr("The folder could not be checked."));
+        labelFolderStats->clear();
+        pushFirstCheckpoint->setEnabled(false);
+        notification->showMessage(NotificationBar::Type::Warning, htmlEscape(git.lastError()),
+                                  tr("Try again"), [this] { refresh(); });
+        return;
+    }
     checkpointList = git.checkpoints();
     unsaved = checkpointList.isEmpty() ? ChangeScan() : git.changesSince(checkpointList.first().id);
     setBusy(false, false);
@@ -695,7 +713,7 @@ void MainWindow::refresh()
         return;
     }
     pages->setCurrentIndex(HistoryPage);
-    if (!git.folderExists()) {
+    if (folderState == Git::Presence::Missing) {
         notification->showMessage(NotificationBar::Type::Warning,
                                   tr("<b>This folder no longer exists.</b> It was deleted or moved. Select a "
                                      "checkpoint and click “Restore whole folder” to bring it back."));
@@ -708,12 +726,16 @@ void MainWindow::showUnprotectedPage()
 {
     pages->setCurrentIndex(UnprotectedPage);
     labelUnprotectedTitle->setText(tr("“%1” is not protected yet").arg(folderName->text()));
-    if (!git.folderExists()) {
+    if (folderState == Git::Presence::Missing) {
         labelFolderStats->setText(tr("This folder does not exist."));
         pushFirstCheckpoint->setEnabled(false);
         return;
     }
     pushFirstCheckpoint->setEnabled(true);
+    if (!QFileInfo(git.folder()).isReadable()) {
+        labelFolderStats->setText(tr("The size of this folder could not be checked."));
+        return;
+    }
     QApplication::setOverrideCursor(Qt::BusyCursor);
     const FolderStats stats = scanFolder(git.folder());
     QApplication::restoreOverrideCursor();
@@ -738,9 +760,9 @@ void MainWindow::updateStatus()
         statusDot->setPixmap(dotPixmap(palette().color(QPalette::WindowText)));
         statusText->setText(QStringLiteral("<b>%1</b><br><small>%2</small>")
                                 .arg(tr("Changes could not be checked"), htmlEscape(unsaved.error)) + details);
-        pushCreate->setEnabled(git.folderExists());
+        pushCreate->setEnabled(folderState == Git::Presence::Present);
         pushCreate->setToolTip(tr("Save the current state of all files in this folder (Ctrl+S)"));
-    } else if (!git.folderExists()) {
+    } else if (folderState == Git::Presence::Missing) {
         statusDot->setPixmap(dotPixmap(kindColor(FileChange::Kind::Deleted)));
         statusText->setText(QStringLiteral("<b>%1</b>").arg(tr("Folder not found")) + details);
         pushCreate->setEnabled(false);
@@ -838,7 +860,7 @@ void MainWindow::populateTimeline(const QString &selectId)
     now->setData(TimelineRole::Highlight, !unsaved.changes.isEmpty());
     if (!unsaved.ok()) {
         now->setData(TimelineRole::Subtitle, tr("Changes could not be checked"));
-    } else if (!git.folderExists()) {
+    } else if (folderState == Git::Presence::Missing) {
         now->setData(TimelineRole::Subtitle, tr("Folder not found"));
     } else if (!unsaved.incompleteNote.isEmpty() && unsaved.changes.isEmpty()) {
         now->setData(TimelineRole::Subtitle, tr("Some folders could not be checked"));
@@ -1070,9 +1092,9 @@ void MainWindow::updateActions()
     const auto change = currentChange();
     const int checked = int(checkedChanges().size());
     pushCompare->setEnabled(change && change->kind == FileChange::Kind::Modified && !change->permissionsOnly
-                            && git.folderExists());
+                            && folderState == Git::Presence::Present);
     pushOpenOld->setEnabled(change && change->kind != FileChange::Kind::Added && !change->folder);
-    pushRestoreFiles->setEnabled(checked > 0 && git.folderExists());
+    pushRestoreFiles->setEnabled(checked > 0 && folderState == Git::Presence::Present);
     pushRestoreFiles->setText(checked > 0 ? tr("Restore %n checked file(s)", nullptr, checked)
                                           : tr("Restore checked files"));
     pushRestoreFiles->setToolTip(checked > 0 ? QString() : tr("Tick the box next to the files you want back"));
@@ -1081,7 +1103,7 @@ void MainWindow::updateActions()
 
 void MainWindow::updateSchedule()
 {
-    const bool usable = git.folderExists();
+    const bool usable = folderState == Git::Presence::Present;
     comboSchedule->setEnabled(usable);
     labelSchedule->setEnabled(usable);
     if (!usable) {
@@ -1111,7 +1133,7 @@ void MainWindow::populateFolderMenu()
     menu->addSection(tr("Recent folders"));
     for (const QString &folder : std::as_const(folders)) {
         QString text = folderLabel(folder);
-        if (!QFileInfo(folder).isDir()) {
+        if (Git::localFolderState(folder) == Git::Presence::Missing) {
             text += ' ' + tr("(missing)");
         }
         menu->addAction(folderThemeIcon(), QString(text).replace('&', QStringLiteral("&&")), this,
@@ -1211,6 +1233,12 @@ bool MainWindow::confirmLargeFolder()
 {
     if (!validFolderChoice(git.folder())) {
         return false;
+    }
+    if (!QFileInfo(git.folder()).isReadable()) {
+        return QMessageBox::question(this, tr("Create checkpoint"),
+                                     tr("The size of this folder could not be checked. The first checkpoint may take "
+                                        "a long time and needs about as much free space as the folder. Continue?"))
+               == QMessageBox::Yes;
     }
     QApplication::setOverrideCursor(Qt::BusyCursor);
     const FolderStats stats = scanFolder(git.folder());
@@ -1658,7 +1686,8 @@ void MainWindow::showFileHistory(const QString &file)
     const QList<FileVersion> versions = git.fileHistory(file);
     setBusy(false, false);
     const QString name = QFileInfo(file).fileName();
-    const bool existsNow = QFileInfo::exists(git.folder() + '/' + file);
+    const Git::Presence state = git.fileStates({file}).value(file);
+    const bool existsNow = state == Git::Presence::Present;
 
     QDialog dialog(this);
     dialog.setWindowTitle(tr("History of %1").arg(name));
@@ -1670,7 +1699,9 @@ void MainWindow::showFileHistory(const QString &file)
     title->setText(QStringLiteral("<b>%1</b><br><small>%2 · %3</small>")
                        .arg(tr("History of “%1”").arg(htmlEscape(name)),
                             tr("in %1").arg(htmlEscape(prettyPath(QFileInfo(git.folder() + '/' + file).path()))),
-                            existsNow ? tr("the file exists now") : tr("the file does not exist now")));
+                            existsNow ? tr("the file exists now")
+                            : state == Git::Presence::Missing ? tr("the file does not exist now")
+                                                              : tr("the file could not be checked")));
     layout->addWidget(title);
 
     auto *list = new QTreeWidget(&dialog);
@@ -1748,7 +1779,7 @@ void MainWindow::showFileHistory(const QString &file)
         pushOpen->setEnabled(usable);
         pushSave->setEnabled(usable);
         pushCompareNow->setEnabled(usable && existsNow);
-        pushRestore->setEnabled(usable && git.folderExists());
+        pushRestore->setEnabled(usable && folderState == Git::Presence::Present && state != Git::Presence::Unavailable);
     };
     connect(list, &QTreeWidget::currentItemChanged, &dialog, update);
     connect(list, &QTreeWidget::itemActivated, &dialog, [&] {
@@ -1840,9 +1871,11 @@ void MainWindow::findFile()
     constexpr int maxShown = 500;
     QFont bold = results->font();
     bold.setBold(true);
+    QHash<QString, Git::Presence> states;
     auto fill = [&](const QString &text) {
         results->clear();
         int found = 0;
+        QStringList shown, unchecked;
         for (const QString &path : all) {
             if (!text.isEmpty() && !path.contains(text, Qt::CaseInsensitive)) {
                 continue;
@@ -1850,14 +1883,22 @@ void MainWindow::findFile()
             if (++found > maxShown) {
                 continue;
             }
+            shown << path;
+            if (!states.contains(path)) {
+                unchecked << path;
+            }
+        }
+        states.insert(git.fileStates(unchecked));
+        for (const QString &path : std::as_const(shown)) {
             const QFileInfo info(path);
-            const bool exists = QFileInfo::exists(git.folder() + '/' + path);
+            const Git::Presence state = states.value(path);
             auto *item = new QTreeWidgetItem(results);
             item->setText(0, info.fileName());
             item->setIcon(0, iconForFile(path));
             item->setToolTip(0, path);
-            item->setText(1, exists ? tr("Exists") : tr("Deleted"));
-            if (!exists) {
+            item->setText(1, state == Git::Presence::Present ? tr("Exists")
+                             : state == Git::Presence::Missing ? tr("Deleted") : tr("Could not check"));
+            if (state == Git::Presence::Missing) {
                 item->setForeground(1, kindColor(FileChange::Kind::Deleted));
                 item->setFont(1, bold);
             }
@@ -1954,7 +1995,7 @@ void MainWindow::changesContextMenu(const QPoint &pos)
     saveOld->setEnabled(change->kind != FileChange::Kind::Added);
     menu.addSeparator();
     QAction *openNow = menu.addAction(tr("Open current file"), this, &MainWindow::openCurrentFile);
-    openNow->setEnabled(change->kind != FileChange::Kind::Deleted && git.folderExists());
+    openNow->setEnabled(change->kind != FileChange::Kind::Deleted && folderState == Git::Presence::Present);
     menu.addAction(tr("Show in file manager"), this, &MainWindow::showInFileManager);
     menu.addSeparator();
     const QString path = change->path;
