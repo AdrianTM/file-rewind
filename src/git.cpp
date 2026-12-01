@@ -3758,14 +3758,12 @@ Git::Result Git::autoCheckpoint(const QString &folder, const QString &store, QSt
         *message = tr("The folder %1 no longer uses the checkpoints the job was made for.").arg(folder);
         return Result::Failed;
     }
-    if (git.rootMode) {
-        // Root only checkpoints an existing, trusted store it was set up for (checked under the lock)
-        if (store.isEmpty()) {
-            *message = tr("Scheduled checkpoints run by the administrator must name their store (--store).");
-            return Result::Failed;
-        }
-        git.requireExistingStore = true;
+    if (git.rootMode && store.isEmpty()) {
+        *message = tr("Scheduled checkpoints run by the administrator must name their store (--store).");
+        return Result::Failed;
     }
+    // A job already dispatched when its schedule is removed must not recreate a deleted store.
+    git.requireExistingStore = !store.isEmpty();
     const Result result = git.createCheckpoint(tr("Automatic checkpoint"), Checkpoint::Kind::Scheduled);
     // What went wrong, or what was left out (unreadable files and folders, separate projects)
     QStringList parts;

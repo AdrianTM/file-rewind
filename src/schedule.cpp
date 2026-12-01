@@ -23,13 +23,20 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QProcessEnvironment>
 #include <QStringList>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <sys/stat.h>
 
 #include "cmd.h"
 
 namespace
 {
 QString systemCronFile = QStringLiteral("/etc/cron.d/restore-gui");
+QString userCrontab = QStringLiteral("crontab");
 
 // Single-quote for the shell that cron uses; '%' is special to cron
 QString cronQuote(const QString &text)
@@ -107,27 +114,59 @@ Schedule::Frequency frequencyOf(const QString &line)
     return Schedule::Frequency::Daily;
 }
 
-QStringList readLines(bool system, bool *ok)
+bool readLines(bool system, QStringList *lines, QString *error = nullptr, bool needCrontab = false)
 {
-    *ok = true;
+    lines->clear();
+    if (error) {
+        error->clear();
+    }
+    QString cause;
     if (system) {
+        struct stat st {};
         QFile file(systemCronFile);
-        if (!file.exists()) {
-            return {};
+        if (::lstat(QFile::encodeName(systemCronFile).constData(), &st) < 0) {
+            if (errno == ENOENT) {
+                return true;
+            }
+            cause = QString::fromLocal8Bit(std::strerror(errno));
+        } else if (S_ISREG(st.st_mode) && file.open(QIODevice::ReadOnly)) {
+            const QByteArray content = file.readAll();
+            if (file.error() == QFile::NoError) {
+                *lines = QString::fromUtf8(content).split('\n');
+                return true;
+            }
         }
-        if (!file.open(QIODevice::ReadOnly)) {
-            *ok = false;
-            return {};
+        if (file.error() != QFile::NoError) {
+            cause = file.errorString();
         }
-        return QString::fromUtf8(file.readAll()).split('\n');
+        cause = cause.isEmpty() ? systemCronFile : systemCronFile + QStringLiteral(": ") + cause;
+    } else {
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+        environment.insert(QStringLiteral("LANGUAGE"), QString());
+        const CmdResult result = Cmd::run(userCrontab, {QStringLiteral("-l")}, {}, {}, &environment);
+        if (result.ok()) {
+            *lines = QString::fromUtf8(result.out).split('\n');
+            return true;
+        }
+        // crontab also exits with 1 on access errors. Only its no-table diagnostic means empty.
+        if (result.exitCode == 1 && result.out.isEmpty() && result.err.startsWith("no crontab for ")
+            && !result.err.trimmed().contains('\n')) {
+            return true;
+        }
+        if (result.failedToStart && !needCrontab) {
+            return true; // cron is optional: no personal schedule can run
+        }
+        cause = result.failedToStart ? QCoreApplication::translate("Schedule", "Is the “cron” package installed?")
+                                     : result.errText();
     }
-    const CmdResult result = Cmd::run(QStringLiteral("crontab"), {QStringLiteral("-l")});
-    if (!result.ok()) {
-        // "no crontab for user" is fine; a missing crontab program is not
-        *ok = result.exitCode == 1;
-        return {};
+    if (error) {
+        *error = QCoreApplication::translate("Schedule", "Could not read the list of scheduled tasks.");
+        if (!cause.isEmpty()) {
+            *error += '\n' + cause;
+        }
     }
-    return QString::fromUtf8(result.out).split('\n');
+    return false;
 }
 } // namespace
 
@@ -136,10 +175,15 @@ void Schedule::setSystemCronFileForTesting(const QString &path)
     systemCronFile = path.isEmpty() ? QStringLiteral("/etc/cron.d/restore-gui") : path;
 }
 
+void Schedule::setUserCrontabForTesting(const QString &program)
+{
+    userCrontab = program.isEmpty() ? QStringLiteral("crontab") : program;
+}
+
 Schedule::Frequency Schedule::current(const QString &folder, bool system)
 {
-    bool ok = false;
-    const QStringList lines = readLines(system, &ok);
+    QStringList lines;
+    readLines(system, &lines);
     const QString job = ' ' + jobCommand(folder);
     for (const QString &line : lines) {
         if (!belongsTo(line, folder)) {
@@ -160,11 +204,23 @@ Schedule::Frequency Schedule::current(const QString &folder, bool system)
 bool Schedule::set(const QString &folder, const QString &store, bool system, Frequency frequency, QString *error)
 {
     // A line break in the name would start a new line in the cron table
-    if (folder.contains('\n') || folder.contains('\r')) {
+    if (frequency != Frequency::Off && (folder.contains('\n') || folder.contains('\r'))) {
         if (error) {
             *error = QCoreApplication::translate("Schedule", "Folder names containing line breaks are not supported.");
         }
         return false;
+    }
+    QStringList lines;
+    const auto mine = [&folder](const QString &line) { return belongsTo(line, folder); };
+    if (!system || frequency == Frequency::Off) {
+        if (readLines(system, &lines, error, frequency != Frequency::Off)) {
+            if (lines.removeIf(mine) == 0 && frequency == Frequency::Off) {
+                return true; // verified off; leave unrelated jobs alone
+            }
+        } else if (!system) {
+            return false;
+        }
+        // If a system table couldn't be read here, the privileged helper can still remove the job.
     }
     CmdResult result;
     if (system) {
@@ -174,16 +230,6 @@ bool Schedule::set(const QString &folder, const QString &store, bool system, Fre
         result = Cmd::runHelper(
             {QStringLiteral("schedule"), store, folder, QString::fromLatin1(words[static_cast<int>(frequency)])});
     } else {
-        bool ok = false;
-        QStringList lines = readLines(false, &ok);
-        if (!ok) {
-            if (error) {
-                *error = QCoreApplication::translate("Schedule", "Could not read the list of scheduled tasks. "
-                                                                 "Is the “cron” package installed?");
-            }
-            return false;
-        }
-        lines.removeIf([&folder](const QString &line) { return belongsTo(line, folder); });
         while (!lines.isEmpty() && lines.last().trimmed().isEmpty()) {
             lines.removeLast();
         }
@@ -192,12 +238,27 @@ bool Schedule::set(const QString &folder, const QString &store, bool system, Fre
                          + jobCommand(folder) + QStringLiteral(" --store ") + cronQuote(store);
         }
         const QByteArray content = lines.isEmpty() ? QByteArray() : (lines.join('\n') + '\n').toUtf8();
-        result = Cmd::run(QStringLiteral("crontab"), {QStringLiteral("-")}, content);
+        result = Cmd::run(userCrontab, {QStringLiteral("-")}, content);
     }
-    if (!result.ok() && error) {
-        *error = result.authCancelled
-                     ? QCoreApplication::translate("Schedule", "Administrator permission was not given.")
-                     : result.errText();
+    // If crontab disappeared between reading and writing, recheck before declaring the schedule off.
+    const bool lostCrontab = !system && result.failedToStart && frequency == Frequency::Off;
+    if (!result.ok() && !lostCrontab) {
+        if (error) {
+            *error = result.authCancelled ? QCoreApplication::translate("Schedule", "Administrator permission was not given.")
+                                          : result.errText();
+        }
+        return false;
     }
-    return result.ok();
+    if (frequency == Frequency::Off) {
+        if (!readLines(system, &lines, error)) {
+            return false;
+        }
+        if (std::any_of(lines.cbegin(), lines.cend(), mine)) {
+            if (error) {
+                *error = QCoreApplication::translate("Schedule", "An automatic checkpoint is still scheduled for this folder.");
+            }
+            return false;
+        }
+    }
+    return true;
 }

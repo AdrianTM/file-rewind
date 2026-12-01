@@ -200,7 +200,7 @@ private:
     QString suppliedPath; // the folder as given, before resolving symlinks
     bool rootMode {false};
     uint trustUid {0}; // owner accepted besides root by the root-mode checks (tests)
-    bool requireExistingStore {false}; // never create a new store (scheduled runs as root)
+    bool requireExistingStore {false}; // a scheduled job bound to an existing store
     bool authCancelled {false};
 
     std::shared_ptr<int> lockFd; // flock()ed lock file descriptor

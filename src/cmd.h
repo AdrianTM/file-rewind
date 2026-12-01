@@ -25,12 +25,15 @@
 #include <QString>
 #include <QStringList>
 
+class QProcessEnvironment;
+
 // Result of running an external program
 struct CmdResult {
     int exitCode {-1};
     QByteArray out;
     QByteArray err;
     bool authCancelled {false}; // pkexec was dismissed or not authorized
+    bool failedToStart {false};
 
     [[nodiscard]] bool ok() const { return exitCode == 0; }
     [[nodiscard]] QString outText() const { return QString::fromUtf8(out).trimmed(); }
@@ -43,7 +46,7 @@ struct CmdResult {
 namespace Cmd
 {
 CmdResult run(const QString &program, const QStringList &args, const QByteArray &input = {},
-              const QString &workDir = {});
+              const QString &workDir = {}, const QProcessEnvironment *environment = nullptr);
 // One operation of the privileged helper (scripts/helper), through pkexec unless already root.
 // The helper only performs a fixed set of checkpoint operations; see the script.
 CmdResult runHelper(const QStringList &args, const QByteArray &input = {});

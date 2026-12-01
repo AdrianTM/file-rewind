@@ -64,12 +64,16 @@ CmdResult Cmd::runHelper(const QStringList &args, const QByteArray &input)
     return result;
 }
 
-CmdResult Cmd::run(const QString &program, const QStringList &args, const QByteArray &input, const QString &workDir)
+CmdResult Cmd::run(const QString &program, const QStringList &args, const QByteArray &input, const QString &workDir,
+                   const QProcessEnvironment *environment)
 {
     CmdResult result;
     QProcess proc;
     if (!workDir.isEmpty()) {
         proc.setWorkingDirectory(workDir);
+    }
+    if (environment) {
+        proc.setProcessEnvironment(*environment);
     }
 
     proc.setProgram(program);
@@ -85,6 +89,7 @@ CmdResult Cmd::run(const QString &program, const QStringList &args, const QByteA
     });
     proc.start();
     if (!proc.waitForStarted()) {
+        result.failedToStart = proc.error() == QProcess::FailedToStart;
         result.err = QStringLiteral("Could not start %1").arg(proc.program()).toUtf8();
         return result;
     }

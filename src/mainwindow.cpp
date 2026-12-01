@@ -2080,8 +2080,17 @@ void MainWindow::deleteAllCheckpoints()
     if (box.clickedButton() != remove) {
         return;
     }
-    Schedule::set(git.folder(), git.gitDir(), systemFolder(), Schedule::Frequency::Off);
     setBusy(true);
+    QString error;
+    if (!Schedule::set(git.folder(), git.gitDir(), systemFolder(), Schedule::Frequency::Off, &error)) {
+        setBusy(false);
+        QMessageBox problem(QMessageBox::Warning, tr("Checkpoints kept"),
+                            tr("The checkpoints were kept because Restore GUI could not verify that "
+                               "automatic checkpoints are off for this folder."), QMessageBox::Ok, this);
+        problem.setDetailedText(error);
+        problem.exec();
+        return;
+    }
     const bool ok = git.deleteAllCheckpoints();
     setBusy(false);
     if (!ok) {

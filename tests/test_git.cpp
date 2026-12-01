@@ -113,7 +113,6 @@ class WindowEnvironment
     QTemporaryDir home;
     EnvOverride testHome {"HOME", QFile::encodeName(home.path())};
     EnvOverride testData {"XDG_DATA_HOME", QFile::encodeName(home.filePath("data"))};
-    EnvOverride testPath {"PATH", QFile::encodeName(home.path()) + ':' + qgetenv("PATH")};
 
 public:
     bool init()
@@ -125,9 +124,14 @@ public:
             return false;
         }
         Schedule::setSystemCronFileForTesting(home.filePath("system-crontab"));
+        Schedule::setUserCrontabForTesting(cron.fileName());
         return true;
     }
-    ~WindowEnvironment() { Schedule::setSystemCronFileForTesting({}); }
+    ~WindowEnvironment()
+    {
+        Schedule::setUserCrontabForTesting({});
+        Schedule::setSystemCronFileForTesting({});
+    }
 };
 
 class PreviewViewer : public QObject
@@ -304,6 +308,149 @@ private slots:
             QCOMPARE(git.fileContent(versions.last().checkpoint.id, name, &read), "saved:" + name.toUtf8());
             QVERIFY(read);
         }
+    }
+
+    // Confirm deletion through the window and capture any warning, including its details.
+    static QString confirmDeletion(MainWindow &window)
+    {
+        QTimer answer;
+        QString warning;
+        connect(&answer, &QTimer::timeout, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box) {
+                return;
+            }
+            for (auto *button : box->buttons()) {
+                if (box->buttonRole(button) == QMessageBox::DestructiveRole) {
+                    button->click();
+                    return;
+                }
+            }
+            warning = box->text() + '\n' + box->detailedText();
+            box->accept();
+        });
+        answer.start(5);
+        window.deleteAllCheckpoints();
+        return warning;
+    }
+
+    void deletionChecksPersonalSchedule_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::newRow("cannot read") << QString("read-error");
+        QTest::newRow("crontab ran and exited 127") << QString("exit-127");
+        QTest::newRow("cannot install") << QString("write-error");
+        QTest::newRow("installation silently ignored") << QString("ignored");
+        QTest::newRow("cannot verify installation") << QString("verify-error");
+        QTest::newRow("already off") << QString("off");
+        QTest::newRow("no crontab") << QString("no-table");
+        QTest::newRow("no crontab executable") << QString("missing-program");
+        QTest::newRow("crontab is not executable") << QString("not-executable");
+    }
+
+    void deletionChecksPersonalSchedule()
+    {
+        if (getuid() == 0) {
+            QSKIP("root uses system schedules");
+        }
+        QFETCH(QString, mode);
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QTemporaryDir dir, jobs;
+        const QString table = jobs.filePath("table");
+        const EnvOverride testTable("RESTORE_TEST_TABLE", QFile::encodeName(table));
+        const EnvOverride testMode("RESTORE_TEST_CRON_MODE", mode.toUtf8());
+        writeFile(jobs.filePath("crontab"), R"(#!/bin/sh
+case "$1" in
+    -l)
+        case "$RESTORE_TEST_CRON_MODE" in
+            no-table) echo 'no crontab for tester' >&2; exit 1 ;;
+            read-error) echo 'read denied' >&2; exit 1 ;;
+            exit-127) echo 'read denied' >&2; exit 127 ;;
+            verify-error) if test -f "$RESTORE_TEST_TABLE.written"; then echo 'verify denied' >&2; exit 1; fi ;;
+        esac
+        cat "$RESTORE_TEST_TABLE" ;;
+    -)
+        touch "$RESTORE_TEST_TABLE.written"
+        case "$RESTORE_TEST_CRON_MODE" in
+            write-error|off|no-table) echo 'install denied' >&2; exit 1 ;;
+            ignored) cat >/dev/null ;;
+            *) cat >"$RESTORE_TEST_TABLE" ;;
+        esac ;;
+    *) exit 2 ;;
+esac
+)");
+        const bool noProgram = mode == "missing-program" || mode == "not-executable";
+        if (mode == "missing-program") {
+            QVERIFY(QFile::remove(jobs.filePath("crontab")));
+        } else {
+            setMode(jobs.filePath("crontab"), mode == "not-executable" ? 0600 : 0700);
+        }
+        Schedule::setUserCrontabForTesting(jobs.filePath("crontab"));
+        writeFile(dir.filePath("notes"), "mine");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString store = git.gitDir();
+        const QByteArray other = "# keep this\n0 0 * * * /usr/bin/true\n";
+        const QByteArray job = "0 * * * * restore-gui --auto-checkpoint '" + dir.path().toUtf8()
+                               + "' --store '" + store.toUtf8() + "'\n";
+        const bool active = mode != "off" && mode != "no-table" && !noProgram;
+        writeFile(table, active ? other + job : other);
+        if (noProgram) {
+            QString error;
+            QVERIFY(!Schedule::set(dir.path(), store, false, Schedule::Frequency::Daily, &error));
+            QVERIFY2(error.contains("“cron” package installed"), qPrintable(error));
+        }
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", dir.path()});
+        MainWindow window(parser);
+        const QString warning = confirmDeletion(window);
+        if (active) {
+            QVERIFY(warning.contains("checkpoints were kept"));
+            const QString reason = mode == "ignored" ? QStringLiteral("still scheduled") : QStringLiteral("denied");
+            QVERIFY2(warning.contains(reason), qPrintable(warning));
+            QCOMPARE(git.checkpoints().size(), 1);
+            QCOMPARE(readFile(table), mode == "verify-error" ? other : other + job);
+            const EnvOverride retry("RESTORE_TEST_CRON_MODE", "working");
+            QCOMPARE(confirmDeletion(window), QString());
+            QCOMPARE(readFile(table), other);
+        } else {
+            QVERIFY(warning.isEmpty());
+            QVERIFY(!QFileInfo::exists(table + ".written"));
+        }
+        QVERIFY(!QFileInfo::exists(store));
+        QCOMPARE(readFile(dir.filePath("notes")), QByteArray("mine"));
+        QString message;
+        QCOMPARE(Git::autoCheckpoint(dir.path(), store, &message), Git::Result::Failed);
+        QVERIFY(!QFileInfo::exists(store)); // even a previously dispatched job cannot recreate it
+    }
+
+    void deletionChecksSystemSchedule()
+    {
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QTemporaryDir root, dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        Git git(dir.path());
+        writeFile(dir.filePath("notes"), "mine");
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY(Schedule::set(dir.path(), git.gitDir(), true, Schedule::Frequency::Daily));
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", dir.path()});
+        MainWindow window(parser);
+        const QString cronDir = root.filePath("cron.d");
+        const auto restoreMode = qScopeGuard([&] { setMode(cronDir, 0700); });
+        setMode(cronDir, 0500);
+        QVERIFY(confirmDeletion(window).contains("checkpoints were kept"));
+        QCOMPARE(git.checkpoints().size(), 1);
+        QCOMPARE(Schedule::current(dir.path(), true), Schedule::Frequency::Daily);
+        setMode(cronDir, 0700);
+        QCOMPARE(confirmDeletion(window), QString());
+        QCOMPARE(Schedule::current(dir.path(), true), Schedule::Frequency::Off);
+        QVERIFY(!QFileInfo::exists(git.gitDir()));
+        QCOMPARE(readFile(dir.filePath("notes")), QByteArray("mine"));
     }
 
     void folderEligibilityUsesCanonicalPath()
@@ -994,10 +1141,12 @@ private slots:
         Git::setStoreRootsForTesting(roots.path() + "/user", root.path() + "/var-lib-restore-gui");
         Cmd::setHelperForTesting(QStringLiteral(HELPER_PATH));
         Git::setForceElevationForTesting(true);
+        Schedule::setSystemCronFileForTesting(root.filePath("cron.d/restore-gui"));
         return true;
     }
     void cleanup()
     {
+        Schedule::setSystemCronFileForTesting({});
         Git::setForceElevationForTesting(false);
         Git::setRootTrustCheckForTesting(-1);
         Git::setLockHolderForTesting({});

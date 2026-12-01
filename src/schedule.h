@@ -33,6 +33,7 @@ enum class Frequency { Off, Hourly, Daily, Weekly, AtStartup };
 
 [[nodiscard]] Frequency current(const QString &folder, bool system);
 void setSystemCronFileForTesting(const QString &path); // empty: the real one
+void setUserCrontabForTesting(const QString &program); // absolute test executable; empty: crontab
 // store: the folder's checkpoint store (system jobs are only created for a store root owns)
 bool set(const QString &folder, const QString &store, bool system, Frequency frequency, QString *error = nullptr);
 } // namespace Schedule
