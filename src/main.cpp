@@ -77,16 +77,11 @@ void setupParser(QCommandLineParser &parser, const QCommandLineOption &autoOptio
 }
 
 // Used by scheduled tasks: save a checkpoint without opening a window
-int autoCheckpoint(const QString &folder)
+int autoCheckpoint(const QString &folder, const QString &store)
 {
-    Git git(folder);
-    if (!git.folderExists()) {
-        qWarning().noquote() << "Folder not found:" << folder;
-        return EXIT_FAILURE;
-    }
-    const auto result = git.createCheckpoint(QObject::tr("Automatic checkpoint"), Checkpoint::Kind::Scheduled);
-    if (result == Git::Result::Failed) {
-        qWarning().noquote() << git.lastError();
+    QString message;
+    if (Git::autoCheckpoint(folder, store, &message) == Git::Result::Failed) {
+        qWarning().noquote() << message;
         return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;
@@ -132,12 +127,17 @@ int main(int argc, char *argv[])
                                         QObject::tr("Save a checkpoint of <dir> if anything changed, then exit "
                                                     "(used for automatic checkpoints)"),
                                         QStringLiteral("dir"));
+    const QCommandLineOption storeOption(QStringLiteral("store"),
+                                         QObject::tr("With --auto-checkpoint: the checkpoint store the job was made "
+                                                     "for (the job does nothing if the folder now uses another)"),
+                                         QStringLiteral("store"));
     const QCommandLineOption remindOption(
         QStringLiteral("remind"),
         QObject::tr("Show a reminder if protected folders have changes that were not saved for a while "
                     "(started at login)"));
     QCommandLineParser parser;
     setupParser(parser, autoOption, remindOption);
+    parser.addOption(storeOption);
     parser.process(*app);
 
     if (parser.isSet(remindOption)) {
@@ -151,7 +151,7 @@ int main(int argc, char *argv[])
     if (parser.isSet(autoOption)) {
         // cron mails any output to the user, so only report real problems
         QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
-        return autoCheckpoint(parser.value(autoOption));
+        return autoCheckpoint(parser.value(autoOption), parser.value(storeOption));
     }
 
     QApplication::setWindowIcon(

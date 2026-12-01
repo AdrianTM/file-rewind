@@ -1,5 +1,579 @@
 #!/bin/bash
-# Runs one command as root for restore-gui (started through pkexec).
-# The command and its arguments arrive as separate words and are run
-# directly, without being interpreted by a shell a second time.
-exec "$@"
+# **********************************************************************
+# * Privileged helper for restore-gui, started through pkexec.
+# *
+# * It does NOT run arbitrary commands. It performs a fixed set of
+# * checkpoint operations on system folders, validates every argument and
+# * builds every command itself:
+# *
+# *   git      STORE FOLDER SUBCOMMAND [OPTIONS...] [-- PATHS...]
+# *   probe    STORE FOLDER RELPATH...   type of each path (never through a symlink)
+# *   walk     STORE FOLDER RELPATH      everything inside a folder
+# *   init     STORE FOLDER              create a new store (ignore rules on stdin)
+# *   mkdir    STORE FOLDER              recreate a deleted folder
+# *   delete   STORE FOLDER              delete all checkpoints of FOLDER
+# *   lock     STORE FOLDER              take the store lock for the calling program
+# *   unlock   STORE FOLDER              release it
+# *   schedule STORE FOLDER off|hourly|daily|weekly|startup
+# *
+# * Only the exact git command lines the program produces are accepted (see GIT_FORMS).
+# *
+# * STORE is /var/lib/restore-gui/NAME.git (bound to FOLDER by its
+# * configuration) or FOLDER/.git (made by older versions).
+# *
+# * Trust rule: git reads its configuration from the store, and that can make
+# * it run programs. So the store, the folder, and every folder above them must
+# * be changeable by root only: no symlinks, owned by root, not writable by
+# * group or others (a sticky folder such as /tmp is fine). Anything else is
+# * refused before git or the file system is touched.
+# **********************************************************************
+set -u
+export LC_ALL=C
+export GIT_EDITOR=false GIT_SEQUENCE_EDITOR=false GIT_PAGER=cat PAGER=cat GIT_TERMINAL_PROMPT=0
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+GIT=/usr/bin/git
+FIND=/usr/bin/find
+SYSTEM_STORE=/var/lib/restore-gui
+CRON_FILE=/etc/cron.d/restore-gui
+PROGRAM=/usr/bin/restore-gui
+TRUSTED_UID=0
+LOCK_WAIT=20 # seconds
+
+# Locations can be redirected only for tests: not as root and not through pkexec
+# (pkexec clears the environment, so a caller can't set these)
+if [[ -z ${PKEXEC_UID:-} && $(id -u) != 0 && -n ${RESTORE_GUI_HELPER_TEST_ROOT:-} ]]; then
+    SYSTEM_STORE=$RESTORE_GUI_HELPER_TEST_ROOT/var-lib-restore-gui
+    CRON_FILE=$RESTORE_GUI_HELPER_TEST_ROOT/cron.d/restore-gui
+    PROGRAM=$RESTORE_GUI_HELPER_TEST_ROOT/restore-gui
+    TRUSTED_UID=$(id -u)
+    LOCK_WAIT=${RESTORE_GUI_HELPER_TEST_LOCK_WAIT:-$LOCK_WAIT}
+fi
+
+die() {
+    printf 'restore-gui helper: %s\n' "$*" >&2
+    exit 3
+}
+
+# Absolute, normalised path: no "." or ".." parts, no "//", no trailing "/", no line break
+valid_folder() {
+    local p=$1
+    [[ $p == /?* && $p != */ && $p != *//* && $p != *$'\n'* ]] || return 1
+    [[ /$p/ != */./* && /$p/ != */../* ]]
+}
+
+# Path inside the folder: relative, no "." or ".." parts
+valid_relative() {
+    local p=$1
+    [[ -n $p && $p != /* && $p != */ && $p != *//* ]] || return 1
+    [[ /$p/ != */./* && /$p/ != */../* ]]
+}
+
+is_revision() {
+    [[ $1 =~ ^[0-9a-f]{40}$ || $1 == HEAD ]]
+}
+
+# One existing entry that only root can change, checked without following symlinks: owned by
+# root, not writable by group or others. A sticky folder (like /tmp) is accepted as a parent,
+# because only an entry's owner can rename it; a sticky file gets no such exception.
+trusted_entry() { # PATH [ancestor]: only an ancestor folder may be sticky instead of private
+    local uid mode
+    [[ -e $1 && ! -L $1 ]] || return 1
+    read -r uid mode < <(stat -c '%u %a' -- "$1") || return 1
+    [[ $uid == 0 || $uid == "$TRUSTED_UID" ]] || return 1
+    mode=$((8#$mode))
+    ((!(mode & 8#022))) && return 0
+    [[ ${2:-} == ancestor && -d $1 ]] && ((mode & 8#1000))
+}
+
+# A regular file only root can change
+trusted_file() {
+    [[ -f $1 ]] && trusted_entry "$1"
+}
+
+# Calls the function named $1 for each leading path of $2 ("a", "a/b", ...). Splits on "/" only,
+# so names containing line breaks are handled whole.
+for_each_prefix() {
+    local callback=$1 rest=$2 current=""
+    while [[ -n $rest ]]; do
+        if [[ $rest == */* ]]; then
+            current+=${current:+/}${rest%%/*}
+            rest=${rest#*/}
+        else
+            current+=${current:+/}$rest
+            rest=""
+        fi
+        "$callback" "$current" || return 1
+    done
+}
+
+TRUSTED_PATH_TARGET=""
+trusted_absolute_prefix() {
+    if [[ /$1 == "$TRUSTED_PATH_TARGET" ]]; then
+        trusted_entry "/$1" # the entry itself: private, even if it is a folder
+    else
+        trusted_entry "/$1" ancestor
+    fi
+}
+
+# Every component of an existing absolute path, from / down. Folders above it may be sticky
+# (like /tmp); the entry itself must be private.
+trusted_path() {
+    TRUSTED_PATH_TARGET=$1
+    if [[ $1 == / ]]; then
+        trusted_entry /
+    else
+        trusted_entry / ancestor && for_each_prefix trusted_absolute_prefix "${1#/}"
+    fi
+}
+
+# The deepest existing folder above (or at) a path, for a path that may not exist yet
+existing_ancestor() {
+    local p=$1
+    while [[ ! -e $p && ! -L $p ]]; do
+        p=$(dirname -- "$p")
+    done
+    printf '%s' "$p"
+}
+
+# Sets STORE, FOLDER and KIND
+select_repository() {
+    STORE=$1
+    FOLDER=$2
+    valid_folder "$FOLDER" || die "invalid folder"
+    if [[ $STORE == "$FOLDER/.git" ]]; then
+        KIND=infolder
+    elif [[ $STORE =~ ^${SYSTEM_STORE//./\\.}/[A-Za-z0-9._-]+\.git$ ]]; then
+        KIND=central
+    else
+        die "invalid store"
+    fi
+    # The folder (or, if it was deleted, what exists above it) must be root's alone
+    trusted_path "$(existing_ancestor "$FOLDER")" || die "the folder can be changed by other users"
+}
+
+# An existing store whose configuration only root can have written, bound to FOLDER
+require_trusted_store() {
+    [[ -d $STORE ]] || die "no checkpoints for this folder"
+    trusted_path "$STORE" || die "the checkpoint store can be changed by other users"
+    trusted_file "$STORE/config" || die "the checkpoint store's configuration can be changed by other users"
+    # No indirection to other repositories, settings or object stores
+    local other
+    for other in config.worktree commondir gitdir objects/info/alternates objects/info/http-alternates; do
+        if [[ -e $STORE/$other || -L $STORE/$other ]]; then
+            die "unexpected layout in the checkpoint store"
+        fi
+    done
+    # Included configuration files could live anywhere
+    if "$GIT" config --file "$STORE/config" --get-regexp '^include(if)?\.' >/dev/null; then
+        die "unexpected configuration in the checkpoint store"
+    fi
+    if [[ $KIND == central ]]; then
+        # Byte-exact comparison (command substitution would drop trailing line breaks)
+        "$GIT" config --file "$STORE/config" -z --get restore-gui.folder | cmp -s - <(printf '%s\0' "$FOLDER") \
+            || die "the checkpoint store belongs to another folder"
+    fi
+}
+
+make_private_store_root() {
+    if [[ -e $SYSTEM_STORE || -L $SYSTEM_STORE ]]; then
+        # Never change the permissions of something that isn't root's own folder
+        if [[ ! -d $SYSTEM_STORE ]] || ! trusted_path "$SYSTEM_STORE"; then
+            return 1
+        fi
+        chmod 0700 -- "$SYSTEM_STORE"
+    else
+        trusted_path "$(dirname -- "$SYSTEM_STORE")" && mkdir -m 0700 -- "$SYSTEM_STORE"
+    fi
+}
+
+make_lock_folder() {
+    if [[ -e $SYSTEM_STORE/locks || -L $SYSTEM_STORE/locks ]]; then
+        [[ -d $SYSTEM_STORE/locks ]] && trusted_entry "$SYSTEM_STORE/locks"
+    else
+        mkdir -m 0700 -- "$SYSTEM_STORE/locks"
+    fi
+}
+
+identity() { # name and e-mail of the user who asked for the operation
+    local login=root name="" entry
+    if [[ -n ${PKEXEC_UID:-} ]]; then
+        entry=$(getent passwd "$PKEXEC_UID") || true
+        if [[ -n $entry ]]; then
+            login=${entry%%:*}
+            name=$(cut -d: -f5 <<<"$entry")
+            name=${name%%,*}
+        fi
+    fi
+    NAME=${name:-$login}
+    EMAIL="$login@$(hostname)"
+}
+
+git_command() {
+    identity
+    GITCMD=("$GIT" --no-pager -c "safe.directory=*" -c core.quotepath=off -c core.hooksPath=/dev/null
+        -c core.editor=false -c sequence.editor=false -c core.pager=cat -c core.fsmonitor=false
+        -c commit.gpgsign=false -c "user.name=$NAME" -c "user.email=$EMAIL"
+        --no-optional-locks --literal-pathspecs "--git-dir=$STORE" "--work-tree=$FOLDER")
+    if [[ $KIND == central ]]; then
+        GITCMD+=(-c core.excludesFile=/dev/null)
+    fi
+    if [[ -d $FOLDER ]]; then
+        GITCMD+=(-C "$FOLDER")
+    fi
+}
+
+# The exact command lines the program uses. The subcommand must be one of the known words; each
+# following argument before "--" is reduced to a placeholder ({REV}, {SRC}, {BLOB}, {FMT_C},
+# {FMT_H}; braces can't occur in a kept argument) or kept as is. The result must be one of these
+# forms, and the number of paths after "--" must fit: none, one, some (1 or more), any.
+LOG_FORMAT_CHECKPOINTS='--format=%H%x1f%at%x1f%s%x1f%(trailers:key=Restore-GUI-Kind,valueonly,separator=)'
+LOG_FORMAT_HISTORY='--format=%x1e%H%x1f%at%x1f%s%x1f%(trailers:key=Restore-GUI-Kind,valueonly,separator=)%x1f'
+git_form_arity() {
+    case $1 in
+    "rev-parse --git-dir" | "rev-parse -q --verify {REV}") echo none ;;
+    "log -z --no-show-signature {FMT_C}") echo none ;;
+    "log --no-show-signature --no-renames --name-status {FMT_H} --") echo one ;;
+    "log --no-show-signature --no-renames --name-only -z --format=") echo none ;;
+    "diff --name-status -z --no-renames {REV}") echo none ;;
+    "diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ {REV} --") echo some ;;
+    "diff --cached --quiet") echo none ;;
+    "diff --cached --quiet --") echo any ;;
+    "ls-files -z --others --exclude-standard" | "ls-files -z --cached") echo none ;;
+    "ls-tree -r -z --name-only {REV}") echo none ;;
+    "ls-tree -r -z --name-only {REV} --") echo any ;;
+    "cat-file blob {BLOB}" | "count-objects -v") echo none ;;
+    "add -A --ignore-errors --" | "add -A --no-ignore-errors --") echo some ;;
+    "commit -q --no-verify --cleanup=whitespace -F -") echo none ;;
+    "commit -q --no-verify --cleanup=whitespace -F - --allow-empty") echo none ;;
+    "commit -q --no-verify --cleanup=whitespace -F - --") echo some ;;
+    "commit -q --no-verify --cleanup=whitespace -F - --allow-empty --") echo some ;;
+    "restore {SRC} --staged --worktree --") echo some ;;
+    "update-index --add -z --stdin" | "update-index --force-remove -z --stdin") echo none ;;
+    *) return 1 ;;
+    esac
+}
+
+op_git() {
+    (($# >= 3)) || die "usage"
+    select_repository "$1" "$2"
+    shift 2
+    if [[ $* == "rev-parse --git-dir" ]]; then
+        # "do checkpoints exist" must work before anything else
+        [[ -d $STORE ]] || exit 1
+    fi
+    require_trusted_store
+
+    local form="" arg separator=0
+    local -a paths=()
+    for arg in "$@"; do
+        if ((separator)); then
+            paths+=("$arg")
+            continue
+        fi
+        if [[ $arg == -- ]]; then
+            separator=1
+            form+=" --"
+        elif [[ -z $form ]]; then
+            case $arg in # the subcommand: one known word
+            rev-parse | log | diff | ls-files | ls-tree | cat-file | count-objects | add | commit | restore | update-index)
+                form=$arg ;;
+            *) die "git command not allowed" ;;
+            esac
+        elif is_revision "$arg"; then
+            form+=" {REV}"
+        elif [[ $arg =~ ^--source=[0-9a-f]{40}$ ]]; then
+            form+=" {SRC}"
+        elif [[ $form == cat-file* && $arg =~ ^[0-9a-f]{40}:. ]]; then
+            form+=" {BLOB}"
+        elif [[ $arg == "$LOG_FORMAT_CHECKPOINTS" ]]; then
+            form+=" {FMT_C}"
+        elif [[ $arg == "$LOG_FORMAT_HISTORY" ]]; then
+            form+=" {FMT_H}"
+        elif [[ $arg =~ ^[-A-Za-z0-9=/_]+$ ]]; then # only exact forms pass below
+            form+=" $arg"
+        else
+            die "git argument not allowed: $arg"
+        fi
+    done
+    local arity
+    arity=$(git_form_arity "$form") || die "git command not allowed: $form"
+    case $arity in
+    none) ((${#paths[@]} == 0)) ;;
+    one) ((${#paths[@]} == 1)) ;;
+    some) ((${#paths[@]} >= 1)) ;;
+    any) true ;;
+    esac || die "wrong number of paths for: $form"
+    git_command
+    exec "${GITCMD[@]}" "$@"
+}
+
+# Paths below FOLDER are only looked at through folders that only root can change, so nothing
+# can be swapped for a symlink in the middle of a path
+trusted_relative_folder() {
+    local current=$FOLDER/$1
+    [[ -e $current || -L $current ]] || return 2 # missing: so is everything below it
+    [[ -d $current ]] && trusted_entry "$current"
+}
+require_trusted_parents() {
+    local parents=$1
+    [[ $parents == */* ]] || return 0
+    parents=${parents%/*}
+    for_each_prefix trusted_relative_folder "$parents"
+    (($? != 1))
+}
+
+op_probe() {
+    (($# >= 3)) || die "usage"
+    select_repository "$1" "$2"
+    shift 2
+    require_trusted_store
+    local -a paths=()
+    local p
+    for p in "$@"; do
+        valid_relative "$p" || die "invalid path"
+        require_trusted_parents "$p" || die "cannot safely check a path"
+        paths+=("$FOLDER/$p")
+    done
+    exec "$FIND" -P "${paths[@]}" -maxdepth 0 -printf '%y\0%p\0'
+}
+
+op_walk() {
+    (($# == 3)) || die "usage"
+    select_repository "$1" "$2"
+    require_trusted_store
+    valid_relative "$3" || die "invalid path"
+    require_trusted_parents "$3/x" || die "cannot safely check a path"
+    exec "$FIND" -P "$FOLDER/$3" -mindepth 1 -printf '%y\0%P\0'
+}
+
+op_init() { # ignore rules on stdin
+    (($# == 2)) || die "usage"
+    select_repository "$1" "$2"
+    # Only brand-new stores; an existing or half-made one can't be verified
+    [[ $KIND == central ]] || die "cannot create checkpoints inside a system folder"
+    [[ -d $FOLDER ]] || die "the folder does not exist"
+    make_private_store_root || die "cannot create $SYSTEM_STORE"
+    [[ ! -e $STORE && ! -L $STORE ]] || die "the checkpoint store already exists"
+    local excludes
+    excludes=$(head -c 65536)
+    git_command
+    "${GITCMD[@]}" init -q || exit
+    "$GIT" config --file "$STORE/config" restore-gui.folder "$FOLDER" || exit
+    mkdir -p -- "$STORE/info" && printf '%s\n' "$excludes" >"$STORE/info/exclude"
+}
+
+op_mkdir() {
+    (($# == 2)) || die "usage"
+    select_repository "$1" "$2"
+    [[ $KIND == central ]] || die "usage"
+    require_trusted_store
+    # Create the missing folders one at a time, below a folder nobody else can write to at all
+    # (not even a sticky one, where another user could create the next name first)
+    local base rest part
+    base=$(existing_ancestor "$FOLDER")
+    # This exact base is checked (owner, ancestry, no group/other write at all) and then used
+    if [[ ! -d $base ]] || ! trusted_path "$base"; then
+        die "cannot safely create the folder here"
+    fi
+    rest=${FOLDER#"$base"}
+    rest=${rest#/}
+    while [[ -n $rest ]]; do
+        part=${rest%%/*}
+        if [[ $rest == */* ]]; then
+            rest=${rest#*/}
+        else
+            rest=""
+        fi
+        base+=/$part
+        if ! mkdir -m 0755 -- "$base" || ! trusted_entry "$base"; then
+            die "cannot create the folder"
+        fi
+    done
+}
+
+op_delete() {
+    (($# == 2)) || die "usage"
+    select_repository "$1" "$2"
+    require_trusted_store
+    rm -rf -- "$STORE"
+}
+
+# ---- Locking ------------------------------------------------------------------------------
+# One persistent lock file per folder, never removed: whoever holds flock() on it may write the
+# folder's checkpoints. Restore GUI running as root (scheduled checkpoints) flocks the same file.
+# The kernel drops the lock when its holder ends, so there is no stale-lock clean-up.
+# The lock belongs to the calling program (PPID): a small holder process keeps it until the
+# program unlocks or exits.
+
+lock_file() {
+    local hash
+    hash=$(printf '%s' "$FOLDER" | sha1sum)
+    printf '%s/locks/%s.lock' "$SYSTEM_STORE" "${hash:0:16}"
+}
+
+# The holder recorded for the lock, if it is alive and really holds the lock file open
+verified_holder() {
+    local file=$1 owner holder fd
+    read -r owner holder 2>/dev/null <"$file.owner" || return 1
+    [[ $owner == "$PPID" && $holder =~ ^[0-9]+$ ]] || return 1
+    for fd in /proc/"$holder"/fd/*; do
+        if [[ $(readlink -- "$fd" 2>/dev/null) == "$file" ]]; then
+            printf '%s' "$holder"
+            return 0
+        fi
+    done
+    return 1
+}
+
+op_lock() {
+    (($# == 2)) || die "usage"
+    select_repository "$1" "$2"
+    make_private_store_root || die "cannot create $SYSTEM_STORE"
+    make_lock_folder || die "cannot create the lock folder"
+    local file owner=$PPID fd
+    file=$(lock_file)
+    if [[ -e $file || -L $file ]]; then
+        trusted_file "$file" || die "unexpected lock file"
+    fi
+    if verified_holder "$file" >/dev/null; then
+        exit 0 # already held for this program
+    fi
+    exec {fd}>>"$file" || die "cannot open the lock file"
+    flock -w "$LOCK_WAIT" "$fd" || die "busy"
+    # The holder shares this open file, and with it the lock, after the helper exits
+    # The holder removes its own record (only if it is still its own) before giving up the lock,
+    # so a record never outlives its lock and never erases the next holder's record
+    (
+        forget() {
+            local recorded
+            recorded=$(head -n 1 -- "$file.owner" 2>/dev/null)
+            [[ $recorded == "$owner $BASHPID" ]] && rm -f -- "$file.owner"
+            exit 0
+        }
+        trap forget TERM
+        while kill -0 "$owner" 2>/dev/null; do
+            sleep 1 {fd}>&- & # sleep must not get a copy of the lock
+            wait $!
+        done
+        forget
+    ) </dev/null >/dev/null 2>&1 &
+    local holder=$!
+    if ! printf '%s %s\n' "$owner" "$holder" 2>/dev/null >"$file.owner.new" \
+        || ! mv -fT -- "$file.owner.new" "$file.owner" 2>/dev/null; then # -T: never into a folder
+        # Without a record nobody could unlock it: give the lock up again before failing
+        kill -TERM "$holder" 2>/dev/null
+        wait "$holder" 2>/dev/null
+        die "cannot record the lock owner"
+    fi
+}
+
+op_unlock() {
+    (($# == 2)) || die "usage"
+    # Releasing must not depend on the folder still being usable (its permissions may have changed
+    # since it was locked): only the folder name as a key, root's own lock folder, and a holder
+    # verified to be this program's
+    FOLDER=$2
+    valid_folder "$FOLDER" || die "invalid folder"
+    [[ -d $SYSTEM_STORE/locks ]] && trusted_path "$SYSTEM_STORE/locks" || exit 0
+    local file holder wait=0
+    file=$(lock_file)
+    if [[ -e $file.owner || -L $file.owner ]]; then
+        trusted_file "$file.owner" || exit 0
+    fi
+    holder=$(verified_holder "$file") || exit 0
+    kill -TERM "$holder" 2>/dev/null
+    while kill -0 "$holder" 2>/dev/null && ((wait++ < 50)); do
+        sleep 0.1
+    done
+}
+
+# ---- Scheduled checkpoints ----------------------------------------------------------------
+
+# cron's shell quoting; '%' is special to cron
+cron_quote() {
+    local q=${1//\'/\'\\\'\'}
+    q=${q//%/\\%}
+    printf "'%s'" "$q"
+}
+
+op_schedule() {
+    (($# == 3)) || die "usage"
+    local frequency=$3 pattern
+    case $frequency in
+    off) pattern="" ;;
+    hourly) pattern="0 * * * *" ;;
+    daily) pattern="30 12 * * *" ;;
+    weekly) pattern="30 12 * * 1" ;;
+    startup) pattern="@reboot" ;;
+    *) die "invalid frequency" ;;
+    esac
+    valid_folder "$2" || die "invalid folder"
+    if [[ $frequency != off ]]; then
+        # Only for a folder whose checkpoints are root's (the job revalidates them when it runs)
+        select_repository "$1" "$2"
+        require_trusted_store
+        # Jobs only ever run the installed program, never one a user could replace
+        if [[ ! -x $PROGRAM ]] || ! trusted_file "$PROGRAM" || ! trusted_path "$PROGRAM"; then
+            die "$PROGRAM is not installed"
+        fi
+    fi
+    local folder=$2 store=$1
+
+    # The whole read-change-write happens under one lock, so no other change is lost
+    make_private_store_root || die "cannot create $SYSTEM_STORE"
+    make_lock_folder || die "cannot create the lock folder"
+    local lockfd
+    if [[ -e $SYSTEM_STORE/locks/cron.lock || -L $SYSTEM_STORE/locks/cron.lock ]]; then
+        trusted_file "$SYSTEM_STORE/locks/cron.lock" || die "unexpected lock file"
+    fi
+    exec {lockfd}>>"$SYSTEM_STORE/locks/cron.lock" || die "cannot lock $CRON_FILE"
+    flock -w 20 "$lockfd" || die "busy"
+
+    local command legacy line tmp
+    # The job names both the folder and its store; the program checks the pair again when it runs
+    command="--auto-checkpoint $(cron_quote "$folder")"
+    legacy="cd $folder && git add . && git commit -m \"Scheduled checkpoint\""
+    local -a lines=()
+    if [[ -f $CRON_FILE ]]; then
+        while IFS= read -r line || [[ -n $line ]]; do
+            if [[ $line != \#* && ($line == *" $command" || $line == *" $command --store "* || $line == *"$legacy"*) ]]; then
+                continue
+            fi
+            lines+=("$line")
+        done <"$CRON_FILE"
+    fi
+    while ((${#lines[@]})) && [[ -z ${lines[-1]//[[:space:]]/} ]]; do
+        unset 'lines[-1]'
+    done
+    if [[ -n $pattern ]]; then
+        lines+=("$pattern root $PROGRAM $command --store $(cron_quote "$store")")
+    fi
+    if ((${#lines[@]} == 0)); then
+        rm -f -- "$CRON_FILE"
+        exit
+    fi
+    mkdir -p -- "$(dirname -- "$CRON_FILE")"
+    # cron ignores file names containing a dot, so the temporary file is never run
+    tmp=$(mktemp "$(dirname -- "$CRON_FILE")/.restore-gui.XXXXXX") || die "cannot write $CRON_FILE"
+    if ! printf '%s\n' "${lines[@]}" >"$tmp" || ! chmod 0644 -- "$tmp" || ! mv -f -- "$tmp" "$CRON_FILE"; then
+        rm -f -- "$tmp"
+        die "cannot write $CRON_FILE"
+    fi
+}
+
+(($# >= 1)) || die "usage"
+operation=$1
+shift
+case $operation in
+git) op_git "$@" ;;
+probe) op_probe "$@" ;;
+walk) op_walk "$@" ;;
+init) op_init "$@" ;;
+mkdir) op_mkdir "$@" ;;
+delete) op_delete "$@" ;;
+lock) op_lock "$@" ;;
+unlock) op_unlock "$@" ;;
+schedule) op_schedule "$@" ;;
+*) die "unknown operation" ;;
+esac

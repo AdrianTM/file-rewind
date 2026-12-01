@@ -1864,7 +1864,7 @@ void MainWindow::scheduleChanged(int index)
 {
     const auto frequency = Schedule::Frequency(comboSchedule->itemData(index).toInt());
     QString error;
-    if (!Schedule::set(git.folder(), systemFolder(), frequency, &error)) {
+    if (!Schedule::set(git.folder(), git.gitDir(), systemFolder(), frequency, &error)) {
         updateSchedule();
         QMessageBox box(QMessageBox::Warning, tr("Something went wrong"),
                         tr("Automatic checkpoints could not be changed."), QMessageBox::Ok, this);
@@ -1908,7 +1908,7 @@ void MainWindow::deleteAllCheckpoints()
     if (box.clickedButton() != remove) {
         return;
     }
-    Schedule::set(git.folder(), systemFolder(), Schedule::Frequency::Off);
+    Schedule::set(git.folder(), git.gitDir(), systemFolder(), Schedule::Frequency::Off);
     setBusy(true);
     const bool ok = git.deleteAllCheckpoints();
     setBusy(false);

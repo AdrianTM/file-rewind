@@ -32,7 +32,9 @@ namespace Schedule
 enum class Frequency { Off, Hourly, Daily, Weekly, AtStartup };
 
 [[nodiscard]] Frequency current(const QString &folder, bool system);
-bool set(const QString &folder, bool system, Frequency frequency, QString *error = nullptr);
+void setSystemCronFileForTesting(const QString &path); // empty: the real one
+// store: the folder's checkpoint store (system jobs are only created for a store root owns)
+bool set(const QString &folder, const QString &store, bool system, Frequency frequency, QString *error = nullptr);
 } // namespace Schedule
 
 #endif // SCHEDULE_H

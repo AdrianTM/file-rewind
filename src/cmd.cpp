@@ -32,9 +32,11 @@ namespace
 {
 const QString pkexec = QStringLiteral("/usr/bin/pkexec");
 
+QString testHelper;
+
 QString helperPath()
 {
-    return QStringLiteral("/usr/lib/%1/helper").arg(QCoreApplication::applicationName());
+    return QStringLiteral("/usr/lib/restore-gui/helper");
 }
 } // namespace
 
@@ -43,8 +45,26 @@ bool Cmd::isRoot()
     return getuid() == 0;
 }
 
-CmdResult Cmd::run(const QString &program, const QStringList &args, bool elevate, const QByteArray &input,
-                   const QString &workDir)
+void Cmd::setHelperForTesting(const QString &path)
+{
+    testHelper = path;
+}
+
+CmdResult Cmd::runHelper(const QStringList &args, const QByteArray &input)
+{
+    if (!testHelper.isEmpty()) {
+        return run(QStringLiteral("/bin/bash"), QStringList {testHelper} + args, input);
+    }
+    if (isRoot()) {
+        return run(helperPath(), args, input);
+    }
+    CmdResult result = run(pkexec, QStringList {helperPath()} + args, input);
+    // pkexec: 126 = dialog dismissed, 127 = not authorized
+    result.authCancelled = result.exitCode == 126 || result.exitCode == 127;
+    return result;
+}
+
+CmdResult Cmd::run(const QString &program, const QStringList &args, const QByteArray &input, const QString &workDir)
 {
     CmdResult result;
     QProcess proc;
@@ -52,15 +72,9 @@ CmdResult Cmd::run(const QString &program, const QStringList &args, bool elevate
         proc.setWorkingDirectory(workDir);
     }
 
-    const bool usePkexec = elevate && !isRoot();
-    if (usePkexec) {
-        proc.setProgram(pkexec);
-        proc.setArguments(QStringList {helperPath(), program} + args);
-    } else {
-        proc.setProgram(program);
-        proc.setArguments(args);
-    }
-    qDebug().noquote() << (usePkexec ? "[root]" : "") << program << args.join(' ');
+    proc.setProgram(program);
+    proc.setArguments(args);
+    qDebug().noquote() << program << args.join(' ');
 
     QEventLoop loop;
     QObject::connect(&proc, &QProcess::finished, &loop, &QEventLoop::quit);
@@ -85,8 +99,6 @@ CmdResult Cmd::run(const QString &program, const QStringList &args, bool elevate
     result.out = proc.readAllStandardOutput();
     result.err = proc.readAllStandardError();
     result.exitCode = (proc.exitStatus() == QProcess::NormalExit) ? proc.exitCode() : -1;
-    // pkexec: 126 = dialog dismissed, 127 = not authorized
-    result.authCancelled = usePkexec && (result.exitCode == 126 || result.exitCode == 127);
     if (!result.ok()) {
         qDebug().noquote() << "  exit" << result.exitCode << result.errText();
     }

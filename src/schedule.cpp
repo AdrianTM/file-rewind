@@ -29,7 +29,7 @@
 
 namespace
 {
-const QString systemCronFile = QStringLiteral("/etc/cron.d/restore-gui");
+QString systemCronFile = QStringLiteral("/etc/cron.d/restore-gui");
 
 // Single-quote for the shell that cron uses; '%' is special to cron
 QString cronQuote(const QString &text)
@@ -57,7 +57,10 @@ bool belongsTo(const QString &line, const QString &folder)
     if (trimmed.startsWith('#')) {
         return false;
     }
-    return trimmed.endsWith(jobCommand(folder)) || trimmed.contains(legacyCommand(folder));
+    // Jobs name the folder and its store: "--auto-checkpoint 'folder' --store 'store'"
+    const QString job = ' ' + jobCommand(folder);
+    return trimmed.endsWith(job) || trimmed.contains(job + QStringLiteral(" --store "))
+           || trimmed.contains(legacyCommand(folder));
 }
 
 QString pattern(Schedule::Frequency frequency)
@@ -128,19 +131,33 @@ QStringList readLines(bool system, bool *ok)
 }
 } // namespace
 
+void Schedule::setSystemCronFileForTesting(const QString &path)
+{
+    systemCronFile = path.isEmpty() ? QStringLiteral("/etc/cron.d/restore-gui") : path;
+}
+
 Schedule::Frequency Schedule::current(const QString &folder, bool system)
 {
     bool ok = false;
     const QStringList lines = readLines(system, &ok);
+    const QString job = ' ' + jobCommand(folder);
     for (const QString &line : lines) {
-        if (belongsTo(line, folder)) {
+        if (!belongsTo(line, folder)) {
+            continue;
+        }
+        // A system job that names the folder but not its store (right after it) is refused when it
+        // runs, so it shows as off until turned on again, which replaces it. The oldest jobs run
+        // git directly and do run, so they show as on and can be turned off.
+        const bool bound = line.contains(job + QStringLiteral(" --store '"));
+        const bool direct = line.contains(legacyCommand(folder));
+        if (!system || bound || direct) {
             return frequencyOf(line);
         }
     }
     return Frequency::Off;
 }
 
-bool Schedule::set(const QString &folder, bool system, Frequency frequency, QString *error)
+bool Schedule::set(const QString &folder, const QString &store, bool system, Frequency frequency, QString *error)
 {
     // A line break in the name would start a new line in the cron table
     if (folder.contains('\n') || folder.contains('\r')) {
@@ -149,38 +166,33 @@ bool Schedule::set(const QString &folder, bool system, Frequency frequency, QStr
         }
         return false;
     }
-    bool ok = false;
-    QStringList lines = readLines(system, &ok);
-    if (!ok) {
-        if (error) {
-            *error = QCoreApplication::translate("Schedule", "Could not read the list of scheduled tasks. "
-                                                             "Is the “cron” package installed?");
-        }
-        return false;
-    }
-    lines.removeIf([&folder](const QString &line) { return belongsTo(line, folder); });
-    while (!lines.isEmpty() && lines.last().trimmed().isEmpty()) {
-        lines.removeLast();
-    }
-    if (frequency != Frequency::Off) {
-        const QString program = QCoreApplication::applicationFilePath();
-        lines << pattern(frequency) + (system ? QStringLiteral(" root ") : QStringLiteral(" ")) + cronQuote(program)
-                     + ' ' + jobCommand(folder);
-    }
-    const QByteArray content = lines.isEmpty() ? QByteArray() : (lines.join('\n') + '\n').toUtf8();
-
     CmdResult result;
     if (system) {
-        if (content.isEmpty()) {
-            result = Cmd::run(QStringLiteral("/bin/rm"), {QStringLiteral("-f"), systemCronFile}, true);
-        } else {
-            result = Cmd::run(QStringLiteral("/bin/sh"),
-                              {QStringLiteral("-c"), QStringLiteral("umask 022 && cat > \"$1\""), QStringLiteral("sh"),
-                               systemCronFile},
-                              true, content);
-        }
+        // Root's jobs are written by the privileged helper, which builds the line itself and only
+        // ever runs the installed program (never one a user could replace)
+        static const char *const words[] = {"off", "hourly", "daily", "weekly", "startup"};
+        result = Cmd::runHelper(
+            {QStringLiteral("schedule"), store, folder, QString::fromLatin1(words[static_cast<int>(frequency)])});
     } else {
-        result = Cmd::run(QStringLiteral("crontab"), {QStringLiteral("-")}, false, content);
+        bool ok = false;
+        QStringList lines = readLines(false, &ok);
+        if (!ok) {
+            if (error) {
+                *error = QCoreApplication::translate("Schedule", "Could not read the list of scheduled tasks. "
+                                                                 "Is the “cron” package installed?");
+            }
+            return false;
+        }
+        lines.removeIf([&folder](const QString &line) { return belongsTo(line, folder); });
+        while (!lines.isEmpty() && lines.last().trimmed().isEmpty()) {
+            lines.removeLast();
+        }
+        if (frequency != Frequency::Off) {
+            lines << pattern(frequency) + ' ' + cronQuote(QCoreApplication::applicationFilePath()) + ' '
+                         + jobCommand(folder) + QStringLiteral(" --store ") + cronQuote(store);
+        }
+        const QByteArray content = lines.isEmpty() ? QByteArray() : (lines.join('\n') + '\n').toUtf8();
+        result = Cmd::run(QStringLiteral("crontab"), {QStringLiteral("-")}, content);
     }
     if (!result.ok() && error) {
         *error = result.authCancelled

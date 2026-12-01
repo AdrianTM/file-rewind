@@ -31,7 +31,6 @@
 
 #include <memory>
 
-class QLockFile;
 
 #include "cmd.h"
 
@@ -110,11 +109,20 @@ public:
     bool deleteAllCheckpoints();
 
     static void setStoreRootsForTesting(const QString &user, const QString &system);
+    static void setForceElevationForTesting(bool on); // treat new folders as system folders
+    static void setLockWaitForTesting(int milliseconds);
+    static void setRootTrustCheckForTesting(int uid);  // apply the root-only checks, trusting uid (-1: off)
+    // Nobody but root (or uid) can change any part of the path: no symlinks, no group/other write
+    [[nodiscard]] static bool isTrustedPath(const QString &path, uint uid);
+    [[nodiscard]] QString untrustedReason() const { return untrusted; }
+    [[nodiscard]] bool runsAsRoot() const { return rootMode; }
     [[nodiscard]] static QString userStoreRoot();
     [[nodiscard]] static QString systemStoreRoot();
     [[nodiscard]] static QStringList protectedFolders(); // folders with a store in the user's central store
     [[nodiscard]] static QString displayLabel(const Checkpoint &checkpoint);
     [[nodiscard]] static QString protectingFolder(const QString &path);
+    // Scheduled job: checkpoint folder if it still uses store (as root, store is required)
+    static Result autoCheckpoint(const QString &folder, const QString &store, QString *message);
     [[nodiscard]] static QString referenceName(const Checkpoint &checkpoint);
 
 private:
@@ -123,9 +131,14 @@ private:
     Storage storageMode {Storage::Central};
     bool elevate {false};
     QString error;
+    QString untrusted; // why root must not use this folder's checkpoints
+    QString suppliedPath; // the folder as given, before resolving symlinks
+    bool rootMode {false};
+    uint trustUid {0}; // owner accepted besides root by the root-mode checks (tests)
+    bool requireExistingStore {false}; // never create a new store (scheduled runs as root)
     bool authCancelled {false};
 
-    std::shared_ptr<QLockFile> storeLock;
+    std::shared_ptr<int> lockFd; // flock()ed lock file descriptor
     int lockDepth {0};
 
     CmdResult git(const QStringList &args, const QByteArray &input = {});
@@ -141,9 +154,13 @@ private:
         StoreLock &operator=(const StoreLock &) = delete;
     };
     bool ensureRepo();
+    void checkRootTrust();
+    bool createFolderSafely(const QString &path);
     bool stageRestoreCollisions(const Checkpoint &target, const QStringList &files, QStringList *affected,
                                 QByteArray *staged);
-    CmdResult find(const QStringList &args);
+    CmdResult findProbe(const QStringList &relativePaths);
+    CmdResult findWalk(const QString &relativePath);
+    [[nodiscard]] QString lockName() const;
     bool probePaths(const QList<QByteArray> &paths, QHash<QByteArray, char> *types);
     bool listInside(const QByteArray &folder, QList<QByteArray> *entries);
     bool saveBeforeRestore(const Checkpoint &target, const QStringList &files, const QString &label,

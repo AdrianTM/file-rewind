@@ -1,13 +1,19 @@
 // Tests for the checkpoint store (src/git.cpp). Build with -DBUILD_TESTING=ON, run with ctest.
 #include <QFile>
+#include <QCryptographicHash>
+#include <QLockFile>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QtTest>
 
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "git.h"
+#include "cmd.h"
+#include "schedule.h"
 
 namespace
 {
@@ -573,8 +579,653 @@ private slots:
         writeFile(dir.path() + "/a.txt", "v1");
         Git git(dir.path());
         QCOMPARE(git.storage(), Git::Storage::InFolder);
-        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        // As root a half-made .git can't be verified, so it is refused; either way nothing is chmodded
+        QCOMPARE(git.createCheckpoint("one"), Cmd::isRoot() ? Git::Result::Failed : Git::Result::Created);
         QCOMPARE(QFileInfo(dir.path()).permissions(), before);
+    }
+
+    // ---- CODE_REVIEW item 3: system folders through the restricted helper (run without pkexec) ----
+
+    // Point the helper's locations into a test root and make new folders system folders.
+    // Never as root or under pkexec: the helper then ignores the test root and would use real paths.
+    bool useHelper(const QTemporaryDir &root)
+    {
+        if (getuid() == 0 || qEnvironmentVariableIsSet("PKEXEC_UID")) {
+            return false;
+        }
+        qputenv("RESTORE_GUI_HELPER_TEST_ROOT", QFile::encodeName(root.path()));
+        Git::setStoreRootsForTesting(roots.path() + "/user", root.path() + "/var-lib-restore-gui");
+        Cmd::setHelperForTesting(QStringLiteral(HELPER_PATH));
+        Git::setForceElevationForTesting(true);
+        return true;
+    }
+    void cleanup()
+    {
+        Git::setForceElevationForTesting(false);
+        Git::setRootTrustCheckForTesting(-1);
+        Cmd::setHelperForTesting({});
+        Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
+        qunsetenv("RESTORE_GUI_HELPER_TEST_ROOT");
+        qunsetenv("RESTORE_GUI_HELPER_TEST_LOCK_TRIES");
+    }
+    // One persistent flock()ed file per folder, shared with Restore GUI running as root
+    static bool tryFlock(const QString &path, int *fd)
+    {
+        *fd = ::open(QFile::encodeName(path).constData(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (*fd >= 0 && ::flock(*fd, LOCK_EX | LOCK_NB) == 0) {
+            return true;
+        }
+        if (*fd >= 0) {
+            ::close(*fd);
+        }
+        return false;
+    }
+    static QString lockPath(const QTemporaryDir &root, const QString &folder)
+    {
+        return root.path() + "/var-lib-restore-gui/locks/"
+               + QCryptographicHash::hash(folder.toUtf8(), QCryptographicHash::Sha1).toHex().left(16) + ".lock";
+    }
+    static void installProgram(const QTemporaryDir &root)
+    {
+        writeFile(root.path() + "/restore-gui", "#!/bin/sh\n");
+        QFile::setPermissions(root.path() + "/restore-gui",
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner
+                                  | QFileDevice::ReadOther | QFileDevice::ExeOther);
+    }
+
+    void systemFolderWorksThroughHelper()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        writeFile(dir.path() + "/b.txt", "b in the checkpoint");
+        Git git(dir.path());
+        QVERIFY(git.needsElevation());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(QFileInfo(root.path() + "/var-lib-restore-gui").permissions(),
+                 QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner | QFileDevice::ReadUser
+                     | QFileDevice::WriteUser | QFileDevice::ExeUser);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/a.txt", "v2");
+        QFile::remove(dir.path() + "/b.txt");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        QVERIFY(git.diff(one.id, {"a.txt"}).contains("+v2"));
+
+        // b.txt comes back from "one" over an ignored file of the same name: captured first
+        ignore(git, "b.txt\n");
+        writeFile(dir.path() + "/b.txt", "ignored bytes");
+        QString safetyId;
+        QVERIFY(git.restoreFolder(one, &safetyId));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v1"));
+        QCOMPARE(readFile(dir.path() + "/b.txt"), QByteArray("b in the checkpoint"));
+        QCOMPARE(git.fileContent(safetyId, "b.txt"), QByteArray("ignored bytes"));
+        QCOMPARE(git.fileHistory("a.txt").size(), 3);
+        int fd = -1;
+        QVERIFY(tryFlock(lockPath(root, git.folder()), &fd)); // released
+        ::close(fd);
+
+        QVERIFY(git.deleteAllCheckpoints());
+        QVERIFY(!QFileInfo::exists(git.gitDir()));
+    }
+
+    void systemScheduleOnlyRunsInstalledProgram()
+    {
+        QTemporaryDir root;
+        QTemporaryDir parent;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        const QString folder = parent.path() + "/it's 100%";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/a.txt", "v1");
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString cron = root.path() + "/cron.d/restore-gui";
+        QString error;
+        QVERIFY(!Schedule::set(folder, git.gitDir(), true, Schedule::Frequency::Daily, &error));
+        QVERIFY(error.contains("not installed"));
+
+        installProgram(root);
+        QVERIFY(Schedule::set(folder, git.gitDir(), true, Schedule::Frequency::Daily, &error));
+        QCOMPARE(readFile(cron), "30 12 * * * root " + QFile::encodeName(root.path()) + "/restore-gui --auto-checkpoint '"
+                                     + QFile::encodeName(parent.path()) + "/it'\\''s 100\\%' --store '"
+                                     + QFile::encodeName(git.gitDir()) + "'\n");
+        QVERIFY(Schedule::set(folder, git.gitDir(), true, Schedule::Frequency::Off, &error));
+        QVERIFY(!QFile::exists(cron));
+    }
+
+    // Many schedule changes at once: none is lost
+    void systemScheduleChangesAreSerialized()
+    {
+        QTemporaryDir root;
+        QTemporaryDir parent;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        installProgram(root);
+        QList<QProcess *> jobs;
+        for (int i = 0; i < 8; ++i) {
+            const QString folder = parent.path() + "/f" + QString::number(i);
+            QVERIFY(QDir().mkpath(folder));
+            Git git(folder);
+            QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+            auto *job = new QProcess(this);
+            job->start("/bin/bash", {HELPER_PATH, "schedule", git.gitDir(), folder, "hourly"});
+            jobs << job;
+        }
+        for (QProcess *job : jobs) {
+            QVERIFY(job->state() == QProcess::NotRunning || job->waitForFinished(30000));
+            QCOMPARE(job->exitCode(), 0);
+        }
+        QCOMPARE(readFile(root.path() + "/cron.d/restore-gui").count('\n'), 8);
+    }
+
+    void helperLockIsSharedWithRootJobs()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString lock = lockPath(root, git.folder());
+        const QStringList lockArgs {"lock", git.gitDir(), git.folder()};
+        int fd = -1;
+
+        QCOMPARE(Cmd::runHelper(lockArgs).exitCode, 0);
+        QCOMPARE(Cmd::runHelper(lockArgs).exitCode, 0); // already this program's
+        QVERIFY(!tryFlock(lock, &fd));                  // a root job would wait
+        QCOMPARE(Cmd::runHelper({"unlock", git.gitDir(), git.folder()}).exitCode, 0);
+        QVERIFY(tryFlock(lock, &fd));
+        QVERIFY(QFile::exists(lock)); // never removed
+
+        // While a root job holds it, another program asking the helper gets "busy"
+        qputenv("RESTORE_GUI_HELPER_TEST_LOCK_WAIT", "1");
+        QProcess contender;
+        contender.start("/bin/bash", {"-c", "/bin/bash \"$0\" lock \"$1\" \"$2\"; exit $?", HELPER_PATH,
+                                      git.gitDir(), git.folder()});
+        QVERIFY(contender.waitForFinished(30000));
+        QCOMPARE(contender.exitCode(), 3);
+        ::close(fd);
+
+        // A program that ends without unlocking: its lock goes with it
+        QProcess shortLived;
+        // ("; true" keeps a separate shell as the lock's owner instead of exec'ing the helper)
+        shortLived.start("/bin/bash", {"-c", "/bin/bash \"$0\" lock \"$1\" \"$2\"; true", HELPER_PATH, git.gitDir(),
+                                       git.folder()});
+        QVERIFY(shortLived.waitForFinished(30000));
+        QCOMPARE(shortLived.exitCode(), 0);
+        bool released = false;
+        for (int i = 0; i < 30 && !released; ++i) {
+            QTest::qWait(200);
+            released = tryFlock(lock, &fd);
+        }
+        QVERIFY(released);
+        ::close(fd);
+    }
+
+    void helperRefusesAnythingElse_data()
+    {
+        QTest::addColumn<QStringList>("args");
+        QTest::newRow("unknown operation") << QStringList {"run", "/bin/sh"};
+        QTest::newRow("git config") << QStringList {"git", "STORE", "FOLDER", "config", "core.pager", "sh"};
+        QTest::newRow("git -c") << QStringList {"git", "STORE", "FOLDER", "log", "-c", "x"};
+        QTest::newRow("diff --output") << QStringList {"git", "STORE", "FOLDER", "diff", "--output=/tmp/x", "HEAD"};
+        QTest::newRow("diff --ext-diff") << QStringList {"git", "STORE", "FOLDER", "diff", "--ext-diff", "HEAD"};
+        QTest::newRow("patch without --no-ext-diff") << QStringList {"git", "STORE", "FOLDER", "diff", "HEAD"};
+        QTest::newRow("revision expression") << QStringList {"git", "STORE", "FOLDER", "diff", "HEAD~1"};
+        QTest::newRow("restore source") << QStringList {"git", "STORE", "FOLDER", "restore", "--source=main", "--", "."};
+        QTest::newRow("commit with editor") << QStringList {"git", "STORE", "FOLDER", "commit", "-q", "--no-verify"};
+        QTest::newRow("custom log format") << QStringList {"git", "STORE", "FOLDER", "log", "--no-show-signature", "--format=%H"};
+        QTest::newRow("commit -F out of order") << QStringList {"git", "STORE", "FOLDER", "commit", "-q", "--no-verify",
+                                                                "--cleanup=whitespace", "-F", "--allow-empty", "-"};
+        QTest::newRow("commit -F twice") << QStringList {"git", "STORE", "FOLDER", "commit", "-q", "--no-verify",
+                                                         "--cleanup=whitespace", "-F", "-", "-F", "-"};
+        QTest::newRow("cached patch") << QStringList {"git", "STORE", "FOLDER", "diff", "--cached", "HEAD"};
+        QTest::newRow("history of two files") << QStringList {"git", "STORE", "FOLDER", "log", "--no-show-signature",
+                                                              "--no-renames", "--name-status", "FMT_H", "--", "a", "b"};
+        QTest::newRow("restore without paths") << QStringList {"git", "STORE", "FOLDER", "restore", "--source=HEAD",
+                                                               "--staged", "--worktree", "--"};
+        QTest::newRow("literal placeholder") << QStringList {"git", "STORE", "FOLDER", "diff", "--name-status", "-z",
+                                                             "--no-renames", "REV"};
+        QTest::newRow("braced placeholder") << QStringList {"git", "STORE", "FOLDER", "diff", "--name-status", "-z",
+                                                            "--no-renames", "{REV}"};
+        QTest::newRow("multiword subcommand") << QStringList {"git", "STORE", "FOLDER", "diff --cached", "--quiet"};
+        QTest::newRow("probe through name with line break") << QStringList {"probe", "STORE", "FOLDER", "x\nlink/z"};
+        QTest::newRow("other store") << QStringList {"git", "/tmp/other.git", "FOLDER", "log"};
+        QTest::newRow("relative folder") << QStringList {"git", "STORE", "relative", "log"};
+        QTest::newRow("dot-dot folder") << QStringList {"probe", "STORE", "FOLDER/../x", "a"};
+        QTest::newRow("probe outside") << QStringList {"probe", "STORE", "FOLDER", "../../etc/shadow"};
+        QTest::newRow("probe through symlink") << QStringList {"probe", "STORE", "FOLDER", "link/x"};
+        QTest::newRow("walk absolute") << QStringList {"walk", "STORE", "FOLDER", "/etc"};
+        QTest::newRow("walk through symlink") << QStringList {"walk", "STORE", "FOLDER", "link"};
+        QTest::newRow("init in folder") << QStringList {"init", "FOLDER/.git", "FOLDER"};
+        QTest::newRow("schedule relative") << QStringList {"schedule", "STORE", "relative", "daily"};
+        QTest::newRow("schedule frequency") << QStringList {"schedule", "STORE", "FOLDER", "* * * * *"};
+        QTest::newRow("schedule other folder") << QStringList {"schedule", "STORE", "/somewhere/else", "daily"};
+        QTest::newRow("delete other folder's store") << QStringList {"delete", "STORE", "/somewhere/else"};
+    }
+    void helperRefusesAnythingElse()
+    {
+        QFETCH(QStringList, args);
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        QTemporaryDir outside;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        QVERIFY(QFile::link(outside.path(), dir.path() + "/link"));
+        QVERIFY(QDir(dir.path()).mkdir("x"));
+        QVERIFY(QFile::link(outside.path(), dir.path() + "/x\nlink"));
+        installProgram(root);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        for (QString &arg : args) {
+            arg.replace("STORE", git.gitDir()).replace("FOLDER", git.folder());
+            arg.replace("FMT_H", "--format=%x1e%H%x1f%at%x1f%s%x1f%(trailers:key=Restore-GUI-Kind,valueonly,separator=)%x1f");
+        }
+        const CmdResult result = Cmd::runHelper(args);
+        QCOMPARE(result.exitCode, 3);
+        QVERIFY(QFileInfo::exists(git.gitDir()));
+    }
+
+    // A folder other users can change is refused before git or the file system is touched
+    void helperRefusesFolderOthersCanChange()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QFile::setPermissions(dir.path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner
+                                              | QFileDevice::WriteGroup | QFileDevice::ExeGroup);
+        const CmdResult result = Cmd::runHelper({"git", git.gitDir(), git.folder(), "log", "--no-show-signature"});
+        QFile::setPermissions(dir.path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        QCOMPARE(result.exitCode, 3);
+        QVERIFY(result.errText().contains("changed by other users"));
+    }
+
+    // Running as root (scheduled checkpoints) uses a folder's own .git only if root alone can change it
+    void rootUsesOnlyTrustedRepositories()
+    {
+        QTemporaryDir dir;
+        initRepo(dir.path());
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git::setRootTrustCheckForTesting(int(getuid()));
+        {
+            Git git(dir.path());
+            QCOMPARE(git.untrustedReason(), QString());
+            QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        }
+        const auto privateMode = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner;
+        QFile::setPermissions(dir.path(), privateMode | QFileDevice::WriteGroup | QFileDevice::ExeGroup);
+        {
+            Git git(dir.path());
+            QVERIFY(!git.untrustedReason().isEmpty());
+            writeFile(dir.path() + "/a.txt", "v2");
+            QCOMPARE(git.createCheckpoint("two"), Git::Result::Failed);
+        }
+        QFile::setPermissions(dir.path(), privateMode);
+        runGit(dir.path(), {"config", "include.path", "/tmp/anything"});
+        {
+            Git git(dir.path());
+            QVERIFY(!git.untrustedReason().isEmpty());
+        }
+    }
+
+    // Store indirection (commondir, alternates) is refused even in a store root owns
+    void helperRefusesStoreIndirection()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        writeFile(git.gitDir() + "/commondir", "/somewhere/else\n");
+        const CmdResult result = Cmd::runHelper({"git", git.gitDir(), git.folder(), "count-objects", "-v"});
+        QCOMPARE(result.exitCode, 3);
+        QVERIFY(result.errText().contains("unexpected layout"));
+    }
+
+    // A deleted folder is recreated only below a folder nobody else can write to (not even a sticky one)
+    void helperRecreatesFolderOnlyBelowPrivateParent()
+    {
+        QTemporaryDir root;
+        QTemporaryDir parent;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        const QString folder = parent.path() + "/deep/folder";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/a.txt", "v1");
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY(QDir(parent.path() + "/deep").removeRecursively());
+        QFile::setPermissions(parent.path(), QFileDevice::Permissions(0x7777)); // rwx for everyone...
+        QVERIFY(::chmod(QFile::encodeName(parent.path()).constData(), 01777) == 0); // ...and sticky
+        QCOMPARE(Cmd::runHelper({"mkdir", git.gitDir(), folder}).exitCode, 3);
+        QVERIFY(!QFile::exists(parent.path() + "/deep"));
+        QVERIFY(::chmod(QFile::encodeName(parent.path()).constData(), 0700) == 0);
+        QCOMPARE(Cmd::runHelper({"mkdir", git.gitDir(), folder}).exitCode, 0);
+        QVERIFY(QFileInfo(folder).isDir());
+    }
+
+    // As root, a folder named through a symlink is refused (it could point anywhere)
+    void rootRefusesFolderReachedThroughSymlink()
+    {
+        QTemporaryDir dir;
+        QTemporaryDir links;
+        writeFile(dir.path() + "/a.txt", "v1");
+        QVERIFY(QFile::link(dir.path(), links.path() + "/folder"));
+        Git::setRootTrustCheckForTesting(int(getuid()));
+        Git viaLink(links.path() + "/folder");
+        QVERIFY(!viaLink.untrustedReason().isEmpty());
+        Git direct(dir.path());
+        QCOMPARE(direct.untrustedReason(), QString());
+    }
+
+    // A scheduled job checkpoints only the store it was made for
+    void autoCheckpointChecksItsStore()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        writeFile(dir.path() + "/a.txt", "v2");
+        QString message;
+        QCOMPARE(Git::autoCheckpoint(dir.path(), roots.path() + "/user/other.git", &message), Git::Result::Failed);
+        QVERIFY(!message.isEmpty());
+        QCOMPARE(Git::autoCheckpoint(dir.path(), git.gitDir(), &message), Git::Result::Created);
+        QCOMPARE(git.checkpoints().first().kind, Checkpoint::Kind::Scheduled);
+    }
+
+    // The lock passes from one live program to another, and the second can still release it itself
+    void helperLockHandsOverBetweenPrograms()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(Cmd::runHelper({"lock", git.gitDir(), git.folder()}).exitCode, 0);
+
+        QProcess second; // locks (waiting for us), unlocks itself, then stays alive a while
+        second.start("/bin/bash", {"-c", "bash \"$0\" lock \"$1\" \"$2\" && echo locked && sleep 1 && "
+                                         "bash \"$0\" unlock \"$1\" \"$2\" && echo unlocked && sleep 5",
+                                   HELPER_PATH, git.gitDir(), git.folder()});
+        QTest::qWait(500);
+        QCOMPARE(Cmd::runHelper({"unlock", git.gitDir(), git.folder()}).exitCode, 0);
+        QByteArray output;
+        auto said = [&](const QByteArray &line) {
+            output += second.readAllStandardOutput();
+            return output.contains(line);
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(said("locked\n"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(said("unlocked\n"), 10000);
+        QCOMPARE(second.state(), QProcess::Running); // still alive, lock released by its own unlock
+        int fd = -1;
+        QVERIFY(tryFlock(lockPath(root, git.folder()), &fd));
+        ::close(fd);
+        second.kill();
+        second.waitForFinished();
+    }
+
+    // ---- root-mode rules applied by the program itself ----
+
+    void rootRefusesWritableConfigEvenIfSticky()
+    {
+        QTemporaryDir dir;
+        initRepo(dir.path());
+        Git::setRootTrustCheckForTesting(int(getuid()));
+        QVERIFY(::chmod(QFile::encodeName(dir.path() + "/.git/config").constData(), 01666) == 0);
+        Git git(dir.path());
+        QVERIFY(!git.untrustedReason().isEmpty());
+    }
+
+    void rootDeleteRechecksBinding()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git setup(dir.path());
+        QCOMPARE(setup.createCheckpoint("one"), Git::Result::Created);
+        Git::setRootTrustCheckForTesting(int(getuid()));
+        Git git(dir.path());
+        QCOMPARE(git.untrustedReason(), QString());
+        runGit(dir.path(), {"config", "--file", git.gitDir() + "/config", "restore-gui.folder", "/somewhere/else"});
+        QVERIFY(!git.deleteAllCheckpoints());
+        QVERIFY(QFileInfo::exists(git.gitDir()));
+    }
+
+    void rootRecreatesFolderOnlyBelowPrivateParent()
+    {
+        QTemporaryDir parent;
+        const QString folder = parent.path() + "/deep/folder";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/a.txt", "v1");
+        Git setup(folder);
+        QCOMPARE(setup.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = setup.checkpoints().first();
+        QVERIFY(QDir(parent.path() + "/deep").removeRecursively());
+        QVERIFY(::chmod(QFile::encodeName(parent.path()).constData(), 01777) == 0);
+        Git::setRootTrustCheckForTesting(int(getuid()));
+        Git git(folder);
+        QVERIFY(!git.restoreFolder(one));
+        QVERIFY(!QFile::exists(parent.path() + "/deep"));
+        QVERIFY(::chmod(QFile::encodeName(parent.path()).constData(), 0700) == 0);
+        Git again(folder);
+        QVERIFY(again.restoreFolder(one));
+        QCOMPARE(readFile(folder + "/a.txt"), QByteArray("v1"));
+    }
+
+    // A scheduled run as root never creates a store: the one it was set up for must exist
+    void rootScheduledRunNeedsExistingStore()
+    {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git::setRootTrustCheckForTesting(int(getuid()));
+        Git git(dir.path());
+        QVERIFY(git.runsAsRoot());
+        QString message;
+        QCOMPARE(Git::autoCheckpoint(dir.path(), git.gitDir(), &message), Git::Result::Failed);
+        QVERIFY(!QFileInfo::exists(git.gitDir()));
+        QCOMPARE(Git::autoCheckpoint(dir.path(), QString(), &message), Git::Result::Failed);
+    }
+
+    // ---- sticky only protects what is already inside a folder ----
+
+    static mode_t modeOf(const QString &path)
+    {
+        struct stat st {};
+        ::lstat(QFile::encodeName(path).constData(), &st);
+        return st.st_mode & 07777;
+    }
+
+    void helperRefusesWritableStickyFolderOrStore_data()
+    {
+        QTest::addColumn<bool>("store");
+        QTest::newRow("folder") << false;
+        QTest::newRow("store") << true;
+    }
+    void helperRefusesWritableStickyFolderOrStore()
+    {
+        QFETCH(bool, store);
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString target = store ? git.gitDir() : git.folder();
+        const mode_t before = modeOf(target);
+        QVERIFY(::chmod(QFile::encodeName(target).constData(), 01777) == 0);
+        const CmdResult result = Cmd::runHelper({"git", git.gitDir(), git.folder(), "count-objects", "-v"});
+        QCOMPARE(result.exitCode, 3);
+        QCOMPARE(modeOf(target), mode_t(01777)); // refused, not "fixed"
+        QVERIFY(::chmod(QFile::encodeName(target).constData(), before) == 0);
+    }
+
+    void rootRefusesWritableStickyRepository_data()
+    {
+        QTest::addColumn<QString>("which");
+        QTest::newRow("folder") << QString();
+        QTest::newRow(".git") << QStringLiteral("/.git");
+    }
+    void rootRefusesWritableStickyRepository()
+    {
+        QFETCH(QString, which);
+        QTemporaryDir dir;
+        initRepo(dir.path());
+        QVERIFY(::chmod(QFile::encodeName(dir.path() + which).constData(), 01777) == 0);
+        Git::setRootTrustCheckForTesting(int(getuid()));
+        Git git(dir.path());
+        QVERIFY(!git.untrustedReason().isEmpty());
+        QCOMPARE(modeOf(dir.path() + which), mode_t(01777));
+        QVERIFY(::chmod(QFile::encodeName(dir.path() + which).constData(), 0700) == 0);
+    }
+
+    // As root, a deleted folder is recreated only for the store it still belongs to
+    void rootDoesNotRecreateFolderWithoutStore()
+    {
+        QTemporaryDir parent;
+        const QString folder = parent.path() + "/folder";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/a.txt", "v1");
+        Git setup(folder);
+        QCOMPARE(setup.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = setup.checkpoints().first();
+        Git::setRootTrustCheckForTesting(int(getuid()));
+        Git git(folder);
+        QVERIFY(QDir(folder).removeRecursively());
+        QVERIFY(QDir(git.gitDir()).removeRecursively()); // store gone after the folder was opened
+        QVERIFY(!git.restoreFolder(one));
+        QVERIFY(!QFile::exists(folder));
+    }
+
+    // If the owner record can't be written, the lock is given up at once
+    void helperReleasesLockWhenOwnerRecordFails()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString lock = lockPath(root, git.folder());
+        QVERIFY(QDir().mkpath(lock + ".owner.new")); // a folder where the record is written
+        QCOMPARE(Cmd::runHelper({"lock", git.gitDir(), git.folder()}).exitCode, 3);
+        int fd = -1;
+        QVERIFY(tryFlock(lock, &fd)); // free again while this program is still running
+        ::close(fd);
+    }
+
+    // Which system jobs are really active
+    void systemJobFormats()
+    {
+        QTemporaryDir dir;
+        const QString cron = dir.path() + "/restore-gui";
+        Schedule::setSystemCronFileForTesting(cron);
+        writeFile(cron, "0 * * * * root cd /data/direct && git add . && git commit -m \"Scheduled checkpoint\"\n"
+                        "0 * * * * root /usr/bin/restore-gui --auto-checkpoint '/data/folder-only'\n"
+                        "0 * * * * root /usr/bin/restore-gui --auto-checkpoint '/data/bound' --store '/var/lib/x.git'\n"
+                        "0 * * * * root /usr/bin/restore-gui --store '/var/lib/y.git' --auto-checkpoint '/data/misplaced'\n");
+        QCOMPARE(Schedule::current("/data/direct", true), Schedule::Frequency::Hourly);   // runs git directly
+        QCOMPARE(Schedule::current("/data/folder-only", true), Schedule::Frequency::Off); // refused when it runs
+        QCOMPARE(Schedule::current("/data/bound", true), Schedule::Frequency::Hourly);
+        QCOMPARE(Schedule::current("/data/misplaced", true), Schedule::Frequency::Off);
+        Schedule::setSystemCronFileForTesting({});
+    }
+
+    // A folder where the final owner record goes: also refused, and the lock is free at once
+    void helperReleasesLockWhenOwnerRecordIsAFolder()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString lock = lockPath(root, git.folder());
+        QVERIFY(QDir().mkpath(lock + ".owner"));
+        QCOMPARE(Cmd::runHelper({"lock", git.gitDir(), git.folder()}).exitCode, 3);
+        int fd = -1;
+        QVERIFY(tryFlock(lock, &fd));
+        ::close(fd);
+    }
+
+    // Unlocking works even if the folder became unusable while it was locked
+    void helperUnlocksAfterFolderChanged()
+    {
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(Cmd::runHelper({"lock", git.gitDir(), git.folder()}).exitCode, 0);
+        const auto privateMode = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner;
+        QFile::setPermissions(dir.path(), privateMode | QFileDevice::WriteGroup | QFileDevice::ExeGroup);
+        QCOMPARE(Cmd::runHelper({"unlock", git.gitDir(), git.folder()}).exitCode, 0);
+        QFile::setPermissions(dir.path(), privateMode);
+        int fd = -1;
+        bool released = false; // (not QTRY_VERIFY: it evaluates once more, and a held flock fails the 2nd try)
+        for (int i = 0; i < 30 && !released; ++i) {
+            released = tryFlock(lockPath(root, git.folder()), &fd);
+            if (!released) {
+                QTest::qWait(100);
+            }
+        }
+        QVERIFY(released);
+        ::close(fd);
+    }
+
+    // A restore that can't get the lock leaves a deleted folder deleted
+    void busyRestoreCreatesNothing()
+    {
+        QTemporaryDir parent;
+        const QString folder = parent.path() + "/folder";
+        QVERIFY(QDir().mkpath(folder));
+        writeFile(folder + "/a.txt", "v1");
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(QDir(folder).removeRecursively());
+        // (root keeps its locks with the system store)
+        const QString lockDir = (Cmd::isRoot() ? Git::systemStoreRoot() : Git::userStoreRoot()) + "/locks";
+        QVERIFY(QDir().mkpath(lockDir));
+        const QString lock = lockDir + '/'
+                             + QCryptographicHash::hash(folder.toUtf8(), QCryptographicHash::Sha1).toHex().left(16)
+                             + ".lock";
+        int fd = -1;
+        QVERIFY(tryFlock(lock, &fd)); // another writer holds it
+        Git::setLockWaitForTesting(300);
+        const bool ok = git.restoreFolder(one);
+        Git::setLockWaitForTesting(20000);
+        ::close(fd);
+        QVERIFY(!ok);
+        QVERIFY(!QFile::exists(folder));
     }
 };
 

@@ -42,7 +42,12 @@ struct CmdResult {
 // running so the GUI repaints while git works.
 namespace Cmd
 {
-CmdResult run(const QString &program, const QStringList &args, bool elevate = false,
-              const QByteArray &input = {}, const QString &workDir = {});
+CmdResult run(const QString &program, const QStringList &args, const QByteArray &input = {},
+              const QString &workDir = {});
+// One operation of the privileged helper (scripts/helper), through pkexec unless already root.
+// The helper only performs a fixed set of checkpoint operations; see the script.
+CmdResult runHelper(const QStringList &args, const QByteArray &input = {});
+// Tests: run this helper script directly, without pkexec
+void setHelperForTesting(const QString &path);
 [[nodiscard]] bool isRoot();
 } // namespace Cmd
