@@ -82,12 +82,21 @@ void setupParser(QCommandLineParser &parser, const QCommandLineOption &autoOptio
 int autoCheckpoint(const QString &folder, const QString &store)
 {
     QString message;
-    if (Git::autoCheckpoint(folder, store, &message) == Git::Result::Failed) {
+    bool incomplete = false;
+    const Git::Result result = Git::autoCheckpoint(folder, store, &message, &incomplete);
+    if (!message.isEmpty()) { // cron mails it
         qWarning().noquote() << message;
-        return EXIT_FAILURE;
     }
-    if (!message.isEmpty()) { // saved, but with a problem (e.g. permissions not recorded): cron mails it
-        qWarning().noquote() << message;
+    // 1 failed, 2 a checkpoint without everything, 3 no new checkpoint needed but something left out
+    switch (result) {
+    case Git::Result::Failed:
+        return EXIT_FAILURE;
+    case Git::Result::Partial:
+        return 2;
+    case Git::Result::NothingToSave:
+        return incomplete ? 3 : EXIT_SUCCESS;
+    case Git::Result::Created:
+        break;
     }
     return EXIT_SUCCESS;
 }

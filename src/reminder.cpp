@@ -205,16 +205,42 @@ void Reminder::quitWhenIdle()
 void Reminder::saveCheckpoints()
 {
     QStringList saved;
+    QStringList incomplete; // left something out (with or without a new checkpoint)
+    QStringList unchanged;
     QStringList failed;
     for (const StaleFolder &folder : std::as_const(stale)) {
         Git git(folder.path);
         const auto result = git.createCheckpoint(tr("Checkpoint from reminder"));
-        (result == Git::Result::Failed ? failed : saved) << folderName(folder.path);
+        if (result == Git::Result::Failed) {
+            failed << folderName(folder.path);
+        } else if (git.incomplete()) {
+            incomplete << folderName(folder.path);
+        } else if (result == Git::Result::NothingToSave) {
+            unchanged << folderName(folder.path);
+        } else {
+            saved << folderName(folder.path);
+        }
     }
+    const QString separator = QStringLiteral(", ");
+    QStringList lines;
     if (!failed.isEmpty()) {
-        notify(tr("Some checkpoints could not be saved"),
-               tr("Open Restore GUI to see what went wrong: %1").arg(failed.join(QStringLiteral(", "))), {});
-    } else {
-        notify(tr("Checkpoint saved"), saved.join(QStringLiteral(", ")), {});
+        lines << tr("Not saved: %1").arg(failed.join(separator));
     }
+    if (!incomplete.isEmpty()) {
+        lines << tr("Not completely saved: %1").arg(incomplete.join(separator));
+    }
+    if (!saved.isEmpty()) {
+        lines << tr("Saved: %1").arg(saved.join(separator));
+    }
+    if (!unchanged.isEmpty()) {
+        lines << tr("Nothing had changed: %1").arg(unchanged.join(separator));
+    }
+    const QString title = !failed.isEmpty()       ? tr("Some checkpoints could not be saved")
+                          : !incomplete.isEmpty() ? tr("Some checkpoints are not complete")
+                          : !saved.isEmpty()      ? tr("Checkpoint saved")
+                                                  : tr("No checkpoint was needed");
+    if (!failed.isEmpty() || !incomplete.isEmpty()) {
+        lines << tr("Open Restore GUI and create a checkpoint there to see the details.");
+    }
+    notify(title, lines.join('\n'), {});
 }

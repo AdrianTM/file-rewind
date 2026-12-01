@@ -1205,11 +1205,13 @@ void MainWindow::createFirstCheckpoint()
         showFailure(tr("The checkpoint could not be created."));
         return;
     }
+    const CheckpointReport report {git.lastError(), git.lastWarning()}; // before anything else runs
     refresh();
-    if (!git.lastWarning().isEmpty()) {
+    if (result == Git::Result::Partial) {
         showCheckpointNotice(NotificationBar::Type::Warning,
-                             tr("<b>“%1” is now protected, except for some folders.</b>")
-                                 .arg(htmlEscape(folderName->text())));
+                             tr("<b>“%1” is protected, but not everything could be saved:</b>")
+                                 .arg(htmlEscape(folderName->text())),
+                             report);
         return;
     }
     notification->showMessage(NotificationBar::Type::Success,
@@ -1218,30 +1220,34 @@ void MainWindow::createFirstCheckpoint()
                                   .arg(htmlEscape(folderName->text())));
 }
 
-// A checkpoint's result with what it could not include (separate Git projects): the first lines in
-// the notification, all of them behind "Show all"
-void MainWindow::showCheckpointNotice(NotificationBar::Type type, const QString &text)
+// A checkpoint's result with what it left out: the first lines in the notification, everything
+// behind "Show all"
+void MainWindow::showCheckpointNotice(NotificationBar::Type type, const QString &text, const CheckpointReport &report)
 {
-    const QString warning = git.lastWarning();
-    if (warning.isEmpty()) {
-        notification->showMessage(type, text);
+    constexpr int shownErrorLines = 3;
+    constexpr int shownWarningLines = 4;
+    const QStringList errorLines = report.error.isEmpty() ? QStringList() : report.error.split('\n');
+    const QStringList warningLines = report.warning.isEmpty() ? QStringList() : report.warning.split('\n');
+    QString details;
+    for (const QStringList &lines : {errorLines.mid(0, shownErrorLines), warningLines.mid(0, shownWarningLines)}) {
+        if (!lines.isEmpty()) {
+            details += QStringLiteral("<br><small>%1</small>")
+                           .arg(htmlEscape(lines.join('\n')).replace('\n', QStringLiteral("<br>")));
+        }
+    }
+    if (errorLines.size() <= shownErrorLines && warningLines.size() <= shownWarningLines) {
+        notification->showMessage(type, text + details);
         return;
     }
-    constexpr int shown = 4;
-    const QStringList lines = warning.split('\n');
-    QString details = htmlEscape(lines.mid(0, shown).join('\n')).replace('\n', QStringLiteral("<br>"));
-    if (lines.size() <= shown) {
-        notification->showMessage(type, text + QStringLiteral("<br><small>%1</small>").arg(details));
-        return;
-    }
-    details += QStringLiteral("<br>…");
-    notification->showMessage(type, text + QStringLiteral("<br><small>%1</small>").arg(details), tr("Show all"),
-                              [this, warning] {
-                                  QMessageBox box(QMessageBox::Information, tr("Not in the checkpoint"),
-                                                  warning.section('\n', 0, 0), QMessageBox::Ok, this);
-                                  box.setDetailedText(warning);
-                                  box.exec();
-                              });
+    QStringList all {report.error, report.warning};
+    all.removeAll(QString());
+    const QString full = all.join(QStringLiteral("\n\n"));
+    notification->showMessage(type, text + details + QStringLiteral("<br>…"), tr("Show all"), [this, full] {
+        QMessageBox box(QMessageBox::Information, tr("Not in the checkpoint"),
+                        tr("These were not saved in the checkpoint."), QMessageBox::Ok, this);
+        box.setDetailedText(full);
+        box.exec();
+    });
 }
 
 void MainWindow::createCheckpoint()
@@ -1290,31 +1296,31 @@ void MainWindow::createCheckpoint()
         showFailure(tr("The checkpoint could not be created."));
         return;
     }
-    const QString warning = git.lastError();
+    const CheckpointReport report {git.lastError(), git.lastWarning()}; // before anything else runs
+    const bool incomplete = git.incomplete();
     shownKey.clear();
     timeline->setCurrentRow(0);
     refresh();
     if (result == Git::Result::NothingToSave) {
-        showCheckpointNotice(git.lastWarning().isEmpty() ? NotificationBar::Type::Info : NotificationBar::Type::Warning,
-                             tr("Nothing changed, so no checkpoint was needed."));
-    } else if (!warning.isEmpty()) {
+        if (incomplete) {
+            showCheckpointNotice(NotificationBar::Type::Warning,
+                                 tr("No new checkpoint was needed, but not everything could be saved:"), report);
+        } else {
+            notification->showMessage(NotificationBar::Type::Info, tr("Nothing changed, so no checkpoint was needed."));
+        }
+    } else if (result == Git::Result::Partial) {
         showCheckpointNotice(NotificationBar::Type::Warning,
-                             tr("The checkpoint was created, but some files could not be read and were left "
-                                "out:<br><small>%1</small>")
-                                 .arg(htmlEscape(warning.section('\n', 0, 2))));
-    } else if (!git.lastWarning().isEmpty()) {
-        showCheckpointNotice(NotificationBar::Type::Warning,
-                             tr("Checkpoint “%1” created.").arg(htmlEscape(Git::displayLabel(checkpointList.first()))));
+                             tr("The checkpoint was created, but not everything could be saved:"), report);
     } else {
         notification->showMessage(NotificationBar::Type::Success,
                                   tr("Checkpoint “%1” created.").arg(htmlEscape(Git::displayLabel(checkpointList.first()))));
     }
 }
 
+
 // What a restore could not put back (owners, special permission bits), for the notification
-QString MainWindow::restoreWarning() const
+QString MainWindow::restoreWarning(const QString &warning) const
 {
-    const QString warning = git.lastWarning();
     if (warning.isEmpty()) {
         return {};
     }
@@ -1401,6 +1407,7 @@ void MainWindow::restoreWholeFolder()
     QString safetyId;
     setBusy(true);
     const bool ok = git.restoreFolder(target, &safetyId);
+    const QString warning = git.lastWarning(); // before anything else runs
     setBusy(false);
     shownKey.clear();
     timeline->setCurrentRow(0);
@@ -1409,23 +1416,25 @@ void MainWindow::restoreWholeFolder()
         showFailure(tr("The folder could not be restored."));
         return;
     }
-    notification->showMessage(git.lastWarning().isEmpty() ? NotificationBar::Type::Success : NotificationBar::Type::Warning,
+    notification->showMessage(warning.isEmpty() ? NotificationBar::Type::Success : NotificationBar::Type::Warning,
                               tr("<b>Restored “%1”.</b> The files you had before were saved as a checkpoint.")
                                       .arg(htmlEscape(Git::displayLabel(target)))
-                                  + restoreWarning(),
+                                  + restoreWarning(warning),
                               tr("Undo"), [this, safetyId] {
                                   for (const Checkpoint &checkpoint : std::as_const(checkpointList)) {
                                       if (checkpoint.id == safetyId) {
                                           setBusy(true);
                                           const bool undone = git.restoreFolder(checkpoint);
+                                          const QString undoWarning = git.lastWarning();
                                           setBusy(false);
                                           refresh();
                                           if (!undone) {
                                               showFailure(tr("The restore could not be undone."));
                                           } else {
-                                              notification->showMessage(git.lastWarning().isEmpty() ? NotificationBar::Type::Success
-                                                                                                   : NotificationBar::Type::Warning,
-                                                                        tr("The restore was undone.") + restoreWarning());
+                                              notification->showMessage(undoWarning.isEmpty() ? NotificationBar::Type::Success
+                                                                                              : NotificationBar::Type::Warning,
+                                                                        tr("The restore was undone.")
+                                                                            + restoreWarning(undoWarning));
                                           }
                                           return;
                                       }
@@ -1480,6 +1489,7 @@ void MainWindow::runRestoreFiles(const Checkpoint &target, const QStringList &fi
     QStringList changed; // can be more than the files (a file that stood where a folder is needed)
     setBusy(true);
     const bool ok = git.restoreFiles(target, files, &safetyId, &changed);
+    const QString warning = git.lastWarning(); // before anything else runs
     setBusy(false);
     shownKey.clear();
     refresh();
@@ -1488,22 +1498,23 @@ void MainWindow::runRestoreFiles(const Checkpoint &target, const QStringList &fi
         return;
     }
     notification->showMessage(
-        git.lastWarning().isEmpty() ? NotificationBar::Type::Success : NotificationBar::Type::Warning,
+        warning.isEmpty() ? NotificationBar::Type::Success : NotificationBar::Type::Warning,
         tr("<b>Restored %n file(s)</b> from “%1”.", nullptr, int(files.size())).arg(htmlEscape(Git::displayLabel(target)))
-            + restoreWarning(),
+            + restoreWarning(warning),
         tr("Undo"), [this, safetyId, changed] {
             for (const Checkpoint &checkpoint : std::as_const(checkpointList)) {
                 if (checkpoint.id == safetyId) {
                     setBusy(true);
                     const bool undone = git.restoreFiles(checkpoint, changed);
+                    const QString undoWarning = git.lastWarning();
                     setBusy(false);
                     refresh();
                     if (!undone) {
                         showFailure(tr("The restore could not be undone."));
                     } else {
-                        notification->showMessage(git.lastWarning().isEmpty() ? NotificationBar::Type::Success
-                                                                                     : NotificationBar::Type::Warning,
-                                                  tr("The restore was undone.") + restoreWarning());
+                        notification->showMessage(undoWarning.isEmpty() ? NotificationBar::Type::Success
+                                                                        : NotificationBar::Type::Warning,
+                                                  tr("The restore was undone.") + restoreWarning(undoWarning));
                     }
                     return;
                 }

@@ -163,8 +163,12 @@ private:
     void showFileHistory(const QString &file);
     void findFile();
     [[nodiscard]] QString formatSize(qint64 bytes) const;
-    [[nodiscard]] QString restoreWarning() const;
-    void showCheckpointNotice(NotificationBar::Type type, const QString &text);
+    [[nodiscard]] QString restoreWarning(const QString &warning) const;
+    struct CheckpointReport {
+        QString error;   // unreadable files, permissions not saved
+        QString warning; // separate projects left out
+    };
+    void showCheckpointNotice(NotificationBar::Type type, const QString &text, const CheckpointReport &report);
     [[nodiscard]] QString describeChanges(const QList<FileChange> &changes) const;
     void addRecentFolder(const QString &path);
     void showFailure(const QString &what);

@@ -162,6 +162,7 @@ bool testActAsRoot = false;
 bool testFailMetadata = false;
 bool testFailRecord = false;
 QString testLockHolder;
+bool testFailGitlinkCheck = false;
 int lockWaitMs = 20000;
 int testRootTrustUid = -1;
 
@@ -370,6 +371,11 @@ void Git::setFailMetadataForTesting(bool on)
 void Git::setFailRecordForTesting(bool on)
 {
     testFailRecord = on;
+}
+
+void Git::setFailGitlinkCheckOnceForTesting()
+{
+    testFailGitlinkCheck = true;
 }
 
 void Git::setLockHolderForTesting(const QString &token)
@@ -1328,33 +1334,79 @@ bool Git::checkNestedProjects(const Checkpoint &target, const QStringList &files
     return true;
 }
 
+// After a search for projects that couldn't look everywhere: the projects git itself recorded in
+// the checkpoint (gitlinks), found without listing their parent folder, are confirmed by exact
+// name and counted as left out
+bool Git::checkGitlinks(bool scanComplete, const QStringList &selection)
+{
+    if (scanComplete) {
+        return true;
+    }
+    if (testFailGitlinkCheck) {
+        testFailGitlinkCheck = false; // once
+        error = QStringLiteral("test: reading the checkpoint failed");
+        return false;
+    }
+    bool ok = false;
+    const QHash<QByteArray, char> types = treeTypes(QStringLiteral("HEAD"), selection, &ok);
+    if (!ok) {
+        return false;
+    }
+    QStringList links;
+    for (auto it = types.cbegin(); it != types.cend(); ++it) {
+        const QString path = QString::fromUtf8(it.key());
+        if (it.value() == 'g' && !excludedProjects.contains(path) && !uncertainProjects.contains(path)) {
+            links << path;
+        }
+    }
+    if (links.isEmpty()) {
+        return true;
+    }
+    QStringList roots;
+    QStringList undecided;
+    bool complete = true;
+    if (!projectRoots(links, &roots, &undecided, &complete, false)) {
+        return false;
+    }
+    excludedProjects += roots;
+    uncertainProjects += undecided;
+    excludedProjects.sort();
+    uncertainProjects.sort();
+    incompleteSave = incompleteSave || !roots.isEmpty() || !undecided.isEmpty();
+    return true;
+}
+
+// The separate projects the last save left out, in words
+QString Git::projectNotes() const
+{
+    QStringList notes;
+    if (!excludedProjects.isEmpty()) {
+        notes << tr("These folders are separate Git projects, so their files are not saved in checkpoints "
+                    "(save them in their own project, or move them out of this folder):")
+                     + '\n' + excludedProjects.join('\n');
+    }
+    if (!uncertainProjects.isEmpty()) {
+        notes << tr("These folders may be separate Git projects (Restore GUI could not check), whose files "
+                    "would not be saved:")
+                     + '\n' + uncertainProjects.join('\n');
+    } else if (!projectsChecked) {
+        notes << tr("Some folders could not be looked into, so separate Git projects in them (whose files "
+                    "are not saved) may not be listed.");
+    }
+    return notes.join(QStringLiteral("\n\n"));
+}
+
 Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, const QStringList &files)
 {
     const Result result = saveCheckpoint(label, kind, files);
-    warning.clear();
-    if (result != Result::Failed) {
-        QStringList notes;
-        if (!excludedProjects.isEmpty()) {
-            notes << tr("These folders are separate Git projects, so their files are not saved in checkpoints "
-                        "(save them in their own project, or move them out of this folder):")
-                         + '\n' + excludedProjects.join('\n');
-        }
-        if (!uncertainProjects.isEmpty()) {
-            notes << tr("These folders may be separate Git projects (Restore GUI could not check), whose files "
-                        "would not be saved:")
-                         + '\n' + uncertainProjects.join('\n');
-        } else if (!projectsChecked) {
-            notes << tr("Some folders could not be looked into, so separate Git projects in them (whose files "
-                        "are not saved) may not be listed.");
-        }
-        warning = notes.join(QStringLiteral("\n\n"));
-    }
+    warning = result == Result::Failed ? QString() : projectNotes();
     return result;
 }
 
 Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, const QStringList &files)
 {
     error.clear();
+    incompleteSave = false;
     if (!folderExists()) {
         error = tr("The folder %1 does not exist.").arg(workTree);
         return Result::Failed;
@@ -1379,6 +1431,7 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
     if (!projectRoots(files, &excludedProjects, &uncertainProjects, &projectsChecked)) {
         return Result::Failed;
     }
+    const bool scanComplete = projectsChecked;
     QStringList selection;
     for (const QString &file : files) {
         QString path = file;
@@ -1447,6 +1500,8 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
         }
     }
     selection = expanded;
+    // Separate projects in scope are never saved (the rest is known once git has added it)
+    incompleteSave = !excludedProjects.isEmpty() || !uncertainProjects.isEmpty();
     if (!files.isEmpty() && selection.isEmpty()) {
         return Result::NothingToSave;
     }
@@ -1509,6 +1564,24 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
             }
         }
     }
+    // Folders git could not list are skipped with only a warning (and success): their new files
+    // are left out. (Not a failure for the safety checkpoint before a restore: git still saves the
+    // files it tracks there, and a restore never touches files it doesn't track.)
+    QByteArrayList closedFolders;
+    for (const QByteArray &line : added.err.split('\n')) {
+        if (line.startsWith("warning: could not open directory '")) {
+            closedFolders << line;
+        }
+    }
+    // Folders the search for projects couldn't look into matter only where git couldn't either:
+    // git skips ignored folders, so an unreadable one there leaves nothing out
+    if (closedFolders.isEmpty()) {
+        projectsChecked = true;
+    }
+    if (added.ok() && !closedFolders.isEmpty() && kind != Checkpoint::Kind::Safety) {
+        added.exitCode = 1;
+        added.err = closedFolders.join('\n');
+    }
     if (!added.ok()) {
         setError(added);
         if (added.authCancelled) {
@@ -1520,6 +1593,10 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
         }
         // Some files could not be read; keep going with the rest but tell the user
     }
+    const bool unreadable = !added.ok();
+    // Anything in the requested scope that this save leaves out: unreadable files and folders,
+    // separate projects, folders that could not be looked into
+    incompleteSave = incompleteSave || unreadable || !projectsChecked;
 
     bool onlyMetadata = false;
     if (!firstCheckpoint) {
@@ -1533,7 +1610,10 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
                 return Result::Failed;
             }
             if (!changed) {
-                return Result::NothingToSave;
+                if (!checkGitlinks(scanComplete, selection)) {
+                    return Result::Failed;
+                }
+                return Result::NothingToSave; // (incomplete() tells whether something was left out)
             }
             onlyMetadata = true;
         }
@@ -1552,15 +1632,32 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
         setError(committed);
         return Result::Failed;
     }
+    // The checkpoint exists now: each further problem only makes it incomplete, and every reason
+    // is reported (a safety checkpoint must be complete)
+    QStringList reasons;
+    if (unreadable) {
+        reasons << error; // what git could not read
+    }
+    if (!checkGitlinks(scanComplete, selection)) {
+        if (kind == Checkpoint::Kind::Safety) {
+            return Result::Failed;
+        }
+        reasons << tr("Restore GUI could not check whether some folders are separate Git projects:") + '\n' + error;
+        incompleteSave = true;
+    }
     if (!recordMetadata(selection)) {
         // The checkpoint exists but without permissions: the next one records them (a checkpoint
         // without them counts as changed), and a restore can't rely on this one
         if (kind == Checkpoint::Kind::Safety) {
             return Result::Failed;
         }
-        error = tr("The checkpoint was saved, but the permissions of its files could not be:") + '\n' + error;
+        reasons << tr("The permissions of the files could not be saved:") + '\n' + error;
+        incompleteSave = true;
     }
-    return Result::Created;
+    reasons.removeAll(QString());
+    error = reasons.join(QStringLiteral("\n\n"));
+    // Saved, but not everything: lastError() and lastWarning() say what is missing
+    return incompleteSave ? Result::Partial : Result::Created;
 }
 
 bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
@@ -1617,7 +1714,18 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
     if (!restoreCheckout(target.id, safety, {}, true) || !applyMetadata(target, safety, {}, true)) {
         return false;
     }
-    return saveCheckpoint(tr("Restored to ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Restore) != Result::Failed;
+    const Result closed = saveCheckpoint(tr("Restored to ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Restore);
+    if (closed == Result::Failed) {
+        return false;
+    }
+    if (closed == Result::Partial) { // the files are restored; its checkpoint misses something
+        QStringList details {error, projectNotes()};
+        details.removeAll(QString());
+        warning = tr("The restore is done, but its checkpoint is not complete:") + '\n'
+                  + details.join(QStringLiteral("\n\n"));
+        error.clear();
+    }
+    return true;
 }
 
 // What a restore will overwrite or delete is decided by what is really on disk,
@@ -1989,7 +2097,12 @@ bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QStri
         setError(committed);
         return false;
     }
-    return recordMetadata({});
+    if (!recordMetadata({})) { // the files are restored (and Undo works); its checkpoint misses this
+        warning = tr("The restore is done, but its checkpoint is not complete:") + '\n'
+                  + tr("The permissions of the files could not be saved:") + '\n' + error;
+        error.clear();
+    }
+    return true;
 }
 
 // Runs a restore with umask 077: whatever git creates starts private, and is opened up only when
@@ -3257,8 +3370,11 @@ QString Git::referenceName(const Checkpoint &checkpoint)
     return displayLabel(checkpoint);
 }
 
-Git::Result Git::autoCheckpoint(const QString &folder, const QString &store, QString *message)
+Git::Result Git::autoCheckpoint(const QString &folder, const QString &store, QString *message, bool *incomplete)
 {
+    if (incomplete) {
+        *incomplete = false;
+    }
     Git git(folder);
     if (!store.isEmpty() && git.gitDir() != store) {
         *message = tr("The folder %1 no longer uses the checkpoints the job was made for.").arg(folder);
@@ -3277,7 +3393,21 @@ Git::Result Git::autoCheckpoint(const QString &folder, const QString &store, QSt
         return Result::Failed;
     }
     const Result result = git.createCheckpoint(tr("Automatic checkpoint"), Checkpoint::Kind::Scheduled);
-    *message = git.lastError();
+    // What went wrong, or what was left out (unreadable files and folders, separate projects)
+    QStringList parts;
+    if (result == Result::Partial) {
+        parts << tr("A checkpoint of %1 was saved, but not everything in it:").arg(folder);
+    } else if (result == Result::NothingToSave && git.incomplete()) {
+        parts << tr("No new checkpoint of %1 was needed, but not everything in it could be saved:").arg(folder);
+    }
+    if (result == Result::Failed || git.incomplete()) {
+        parts << git.lastError() << git.lastWarning();
+    }
+    parts.removeAll(QString());
+    *message = parts.join(QStringLiteral("\n\n"));
+    if (incomplete) {
+        *incomplete = result != Result::Failed && git.incomplete();
+    }
     return result;
 }
 

@@ -643,6 +643,8 @@ private slots:
         Git::setForceElevationForTesting(false);
         Git::setRootTrustCheckForTesting(-1);
         Git::setLockHolderForTesting({});
+        Git::setFailRecordForTesting(false);
+        Git::setFailMetadataForTesting(false);
         Cmd::setHelperForTesting({});
         Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
         qunsetenv("RESTORE_GUI_HELPER_TEST_ROOT");
@@ -1691,8 +1693,9 @@ private slots:
         writeFile(dir.path() + "/a.txt", "v1");
         Git git(dir.path());
         Git::setFailRecordForTesting(true);
-        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Git::Result first = git.createCheckpoint("one");
         Git::setFailRecordForTesting(false);
+        QCOMPARE(first, Git::Result::Partial); // saved, but not completely
         QVERIFY(!git.lastError().isEmpty()); // reported
         QCOMPARE(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "list", "HEAD"}),
                  QByteArray());
@@ -2260,7 +2263,7 @@ private slots:
         writeFile(dir.path() + "/notes.txt", "mine");
         makeProject(dir.path() + "/project");
         Git git(dir.path());
-        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Partial);
         QCOMPARE(listedProjects(git), QStringList {"project"});
         const QString one = git.checkpoints().first().id;
         QCOMPARE(git.fileContent(one, "notes.txt"), QByteArray("mine"));
@@ -2296,7 +2299,7 @@ private slots:
         runGit(odd, {"init", "-q"}); // no commit yet
         writeFile(odd + "/draft.txt", "draft");
         Git git(dir.path());
-        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Partial);
         QCOMPARE(git.lastError(), QString()); // not "could not be read"
         QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes.txt"), QByteArray("mine"));
         // (the listing is line-based; the newline in a name shows as one)
@@ -2333,10 +2336,11 @@ private slots:
         }
         QCOMPARE(git.createCheckpoint("only the project", Checkpoint::Kind::Manual, freshOnly),
                  Git::Result::NothingToSave);
+        QVERIFY(git.incomplete()); // nothing saved, and the selection was not complete
         QCOMPARE(listedProjects(git), QStringList {"fresh"});
         QCOMPARE(git.checkpoints().first().id, one);
 
-        QCOMPARE(git.createCheckpoint("two", Checkpoint::Kind::Manual, selection), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("two", Checkpoint::Kind::Manual, selection), Git::Result::Partial);
         QCOMPARE(listedProjects(git), QStringList {"fresh"});
         const QString two = git.checkpoints().first().id;
         QCOMPARE(git.fileContent(two, "notes.txt"), QByteArray("new"));
@@ -2376,7 +2380,7 @@ private slots:
         writeFile(dir.path() + "/project/code", "v2");
         writeFile(dir.path() + "/notes", "newer");
         QCOMPARE(git.createCheckpoint("selected", Checkpoint::Kind::Manual, {"project/code", "notes"}),
-                 Git::Result::Created);
+                 Git::Result::Partial);
         QCOMPARE(listedProjects(git), QStringList {"project"});
         QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("newer"));
         QCOMPARE(git.fileContent(git.checkpoints().first().id, "project/code"), QByteArray("v1")); // not v2
@@ -2385,7 +2389,7 @@ private slots:
         QCOMPARE(listedProjects(git), QStringList {"project"});
 
         // The whole folder: what it reports is what it saves (older checkpoints keep their copy)
-        QCOMPARE(git.createCheckpoint("whole"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("whole"), Git::Result::Partial);
         QCOMPARE(listedProjects(git), QStringList {"project"});
         const QString whole = git.checkpoints().first().id;
         bool ok = true;
@@ -2406,7 +2410,7 @@ private slots:
         runGit(dir.path() + "/fresh", {"init", "-q"});
         writeFile(dir.path() + "/fresh/draft", "draft");
         Git git(dir.path());
-        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Partial);
         QCOMPARE(git.lastError(), QString());
         QCOMPARE(listedProjects(git), (QStringList {"committed", "fresh"}));
 
@@ -2416,7 +2420,7 @@ private slots:
         writeFile(dir.path() + "/secret", "key");
         setMode(dir.path() + "/secret", 0000);
         writeFile(dir.path() + "/notes", "changed");
-        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Partial);
         setMode(dir.path() + "/secret", 0600);
         QVERIFY(git.lastError().contains("secret"));
         QVERIFY(!git.lastError().contains("fresh"));
@@ -2446,7 +2450,7 @@ private slots:
         QVERIFY(!git.restoreFiles(base, {"outer"}));
         QCOMPARE(readFile(dir.path() + "/outer/project/code"), QByteArray("unsaved edit"));
         // ...also after a checkpoint has stopped tracking the project's files
-        QCOMPARE(git.createCheckpoint("now"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("now"), Git::Result::Partial);
         QVERIFY(!git.restoreFolder(base));
         QCOMPARE(readFile(dir.path() + "/outer/project/code"), QByteArray("unsaved edit"));
 
@@ -2497,7 +2501,7 @@ private slots:
         runGit(dir.path() + "/outer/project", {"-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"});
         writeFile(dir.path() + "/outer/project/code", "v2");
         writeFile(dir.path() + "/outer/notes", "new");
-        QCOMPARE(git.createCheckpoint("outer", Checkpoint::Kind::Manual, {"outer"}), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("outer", Checkpoint::Kind::Manual, {"outer"}), Git::Result::Partial);
         QCOMPARE(listedProjects(git), QStringList {"outer/project"});
         const QString id = git.checkpoints().first().id;
         QCOMPARE(git.fileContent(id, "outer/notes"), QByteArray("new"));
@@ -2563,10 +2567,10 @@ private slots:
         writeFile(dir.path() + "/notes", "old");
         makeProject(dir.path() + "/project");
         Git git(dir.path());
-        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Partial);
         const Checkpoint one = git.checkpoints().first();
         writeFile(dir.path() + "/notes", "new");
-        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Partial);
         writeFile(dir.path() + "/project/code.c", "unsaved");
         QVERIFY2(git.restoreFolder(one), qPrintable(git.lastError()));
         QCOMPARE(readFile(dir.path() + "/notes"), QByteArray("old"));
@@ -2612,7 +2616,7 @@ private slots:
         runGit(dir.path() + "/outer/project", {"-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"});
         writeFile(dir.path() + "/outer/project/code.c", "v2");
         writeFile(dir.path() + "/outer/notes", "new");
-        QCOMPARE(git.createCheckpoint("outer", Checkpoint::Kind::Manual, {"outer"}), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("outer", Checkpoint::Kind::Manual, {"outer"}), Git::Result::Partial);
         QCOMPARE(git.fileContent(git.checkpoints().first().id, "outer/notes"), QByteArray("new"));
         QCOMPARE(listedProjects(git), QStringList {"outer/project"});
         QCOMPARE(git.fileContent(git.checkpoints().first().id, "outer/project/code.c"), QByteArray("v1"));
@@ -2665,12 +2669,12 @@ private slots:
         runGit(dir.path(), {"config", "submodule.mod.active", "true"});
         writeFile(dir.path() + "/notes", "old");
         Git git(dir.path());
-        QCOMPARE(git.createCheckpoint("base"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("base"), Git::Result::Partial);
         const Checkpoint base = git.checkpoints().first();
         writeFile(dir.path() + "/mod/code.c", "v2");
         runGit(dir.path() + "/mod", {"-c", "commit.gpgsign=false", "commit", "-q", "-am", "v2"});
         const QByteArray v2 = runGit(dir.path() + "/mod", {"rev-parse", "HEAD"});
-        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Partial);
         writeFile(dir.path() + "/mod/code.c", "dirty");
         writeFile(dir.path() + "/notes", "new");
 
@@ -2720,7 +2724,7 @@ private slots:
         for (const FileChange &change : git.unsavedChanges()) {
             selection << change.path;
         }
-        QCOMPARE(git.createCheckpoint("two", Checkpoint::Kind::Manual, selection), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("two", Checkpoint::Kind::Manual, selection), Git::Result::Partial);
         QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("new"));
         QVERIFY(git.lastWarning().contains("could not check"));
         QVERIFY(git.lastWarning().endsWith("\nmod"));
@@ -2774,7 +2778,7 @@ private slots:
         const Git::Result result = git.createCheckpoint("two", Checkpoint::Kind::Manual, {"mod/", "notes"});
         const QString warning = git.lastWarning();
         setMode(dir.path() + "/mod/.git", 0755);
-        QCOMPARE(result, Git::Result::Created);
+        QCOMPARE(result, Git::Result::Partial);
         QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("new"));
         QVERIFY2(warning.endsWith("\nmod"), qPrintable(warning));
     }
@@ -2800,7 +2804,7 @@ private slots:
         const Git::Result result = git.createCheckpoint("two", Checkpoint::Kind::Manual, {"group"});
         const QString warning = git.lastWarning();
         setMode(dir.path() + "/group/mod/.git", 0755);
-        QCOMPARE(result, Git::Result::Created);
+        QCOMPARE(result, Git::Result::Partial);
         const QString id = git.checkpoints().first().id;
         QCOMPARE(git.fileContent(id, "group/notes"), QByteArray("new"));
         QCOMPARE(git.fileContent(id, "group/docs/report"), QByteArray("new"));
@@ -2821,6 +2825,219 @@ private slots:
         writeFile(dir.path() + "/notes", "new");
         QCOMPARE(git.createCheckpoint("notes", Checkpoint::Kind::Manual, {"notes"}), Git::Result::Created);
         QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("new"));
+    }
+
+    // ---- CODE_REVIEW item 9: a partial checkpoint is never reported as a complete one ----
+
+    void partialCheckpointsAreDistinct()
+    {
+        if (getuid() == 0) {
+            QSKIP("root can read unreadable files");
+        }
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes", "mine");
+        writeFile(dir.path() + "/secret", "key");
+        setMode(dir.path() + "/secret", 0000);
+        Git git(dir.path());
+        const Git::Result first = git.createCheckpoint("one"); // the first checkpoint, too
+        setMode(dir.path() + "/secret", 0600);
+        QCOMPARE(first, Git::Result::Partial);
+        QVERIFY(git.lastError().contains("secret"));
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("mine"));
+
+        // Only an unreadable change: no new checkpoint, but not complete either
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created); // secret, readable now
+        setMode(dir.path() + "/secret", 0000);
+        QCOMPARE(git.createCheckpoint("closed"), Git::Result::Partial); // its new mode saved, not re-read
+        setMode(dir.path() + "/secret", 0200);
+        writeFile(dir.path() + "/secret", "new key");
+        setMode(dir.path() + "/secret", 0000); // the recorded mode: only the unreadable bytes changed
+        const Git::Result unread = git.createCheckpoint("three");
+        setMode(dir.path() + "/secret", 0600);
+        QCOMPARE(unread, Git::Result::NothingToSave);
+        QVERIFY(git.incomplete());
+        QVERIFY(git.lastError().contains("secret"));
+        QCOMPARE(git.createCheckpoint("four"), Git::Result::Created); // readable again: complete
+        QVERIFY(!git.incomplete());
+    }
+
+    // Scheduled runs: a checkpoint that left something out exits with 2, a repeat that needed no
+    // new checkpoint with 3, and both say what (cron mails the output)
+    void scheduledIncompleteCheckpointExitCodes_data()
+    {
+        QTest::addColumn<QString>("leftOut");
+        QTest::newRow("unreadable file") << "secret";
+        QTest::newRow("unreadable folder") << "closed";
+        QTest::newRow("new project") << "fresh";
+        QTest::newRow("project in an unlistable folder") << "mod";
+    }
+    void scheduledIncompleteCheckpointExitCodes()
+    {
+        QFETCH(QString, leftOut);
+        if (getuid() == 0) {
+            QSKIP("scheduled runs as root need a system store");
+        }
+        QTemporaryDir data;
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes", "mine");
+        const QString path = dir.path() + '/' + leftOut;
+        if (leftOut == "secret") {
+            writeFile(path, "key");
+        } else if (leftOut == "mod") { // a committed project with unsaved work, its folder 0300
+            makeProject(path);
+            writeFile(path + "/draft", "unsaved");
+        } else {
+            QVERIFY(QDir().mkpath(path));
+            writeFile(path + "/draft", "draft");
+            if (leftOut == "fresh") {
+                runGit(path, {"init", "-q"});
+            }
+        }
+        if (leftOut == "mod") {
+            setMode(path, 0300);
+        } else if (leftOut != "fresh") {
+            setMode(path, 0000);
+        }
+        auto run = [&](QByteArray *output) {
+            QProcess process;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("XDG_DATA_HOME", data.path()); // its own personal store
+            env.insert("HOME", data.path());
+            process.setProcessEnvironment(env);
+            process.start(RESTORE_GUI_BINARY, {"--auto-checkpoint", dir.path()});
+            process.waitForFinished(60000);
+            *output = process.readAllStandardError();
+            return process.exitCode();
+        };
+        QByteArray first;
+        QByteArray repeat;
+        const int firstCode = run(&first);
+        const int repeatCode = run(&repeat);
+        setMode(path, 0700);
+        QCOMPARE(firstCode, 2);
+        QVERIFY2(first.contains(leftOut.toUtf8()) && first.contains("was saved, but not everything"), first.constData());
+        QCOMPARE(repeatCode, 3);
+        QVERIFY2(repeat.contains(leftOut.toUtf8()) && repeat.contains("No new checkpoint"), repeat.constData());
+    }
+
+    // Checking the recorded projects fails after the checkpoint was made: it stays, gets its
+    // permissions, and is reported as incomplete (exit status 2 for a scheduled run)
+    void failedProjectCheckAfterCommit()
+    {
+        if (getuid() == 0) {
+            QSKIP("root can list every folder");
+        }
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes", "mine");
+        makeProject(dir.path() + "/mod");
+        writeFile(dir.path() + "/mod/draft", "unsaved");
+        Git git(dir.path());
+        setMode(dir.path() + "/mod", 0300); // so the search for projects is incomplete
+        QString message;
+        Git::setFailGitlinkCheckOnceForTesting();
+        const Git::Result result = Git::autoCheckpoint(dir.path(), {}, &message);
+        setMode(dir.path() + "/mod", 0700);
+        QCOMPARE(result, Git::Result::Partial);
+        QVERIFY2(message.contains("test: reading the checkpoint failed"), qPrintable(message));
+        QCOMPARE(git.checkpoints().size(), 1);
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("mine"));
+        QVERIFY(!runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "list", "HEAD"})
+                     .trimmed()
+                     .isEmpty());
+    }
+
+    // Several problems with one checkpoint: every reason is reported
+    void everyReasonIsReported_data()
+    {
+        QTest::addColumn<bool>("unreadableFile");
+        QTest::addColumn<bool>("failRecord");
+        QTest::newRow("unreadable file + project check") << true << false;
+        QTest::newRow("project check + permissions") << false << true;
+    }
+    void everyReasonIsReported()
+    {
+        QFETCH(bool, unreadableFile);
+        QFETCH(bool, failRecord);
+        if (getuid() == 0) {
+            QSKIP("root can read everything");
+        }
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes", "mine");
+        writeFile(dir.path() + "/secret", "key");
+        makeProject(dir.path() + "/mod");
+        if (unreadableFile) {
+            setMode(dir.path() + "/secret", 0000);
+        }
+        setMode(dir.path() + "/mod", 0300);
+        QString message;
+        Git::setFailGitlinkCheckOnceForTesting();
+        Git::setFailRecordForTesting(failRecord);
+        const Git::Result result = Git::autoCheckpoint(dir.path(), {}, &message);
+        Git::setFailRecordForTesting(false);
+        setMode(dir.path() + "/mod", 0700);
+        setMode(dir.path() + "/secret", 0600);
+        QCOMPARE(result, Git::Result::Partial);
+        QVERIFY2(message.contains("test: reading the checkpoint failed"), qPrintable(message));
+        QCOMPARE(message.contains("secret"), unreadableFile);
+        QCOMPARE(message.contains("permissions of the files could not be saved"), failRecord);
+    }
+
+    // An unreadable folder the folder's own rules ignore leaves nothing out
+    void ignoredUnreadableFolderIsNotAnOmission()
+    {
+        if (getuid() == 0) {
+            QSKIP("scheduled runs as root need a system store");
+        }
+        QTemporaryDir data;
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/notes", "mine");
+        writeFile(dir.path() + "/.gitignore", "cache/\n");
+        QVERIFY(QDir().mkpath(dir.path() + "/cache"));
+        writeFile(dir.path() + "/cache/draft", "draft");
+        setMode(dir.path() + "/cache", 0000);
+        QList<int> codes;
+        QByteArray output;
+        for (int i = 0; i < 2; ++i) {
+            QProcess process;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("XDG_DATA_HOME", data.path());
+            env.insert("HOME", data.path());
+            process.setProcessEnvironment(env);
+            process.start(RESTORE_GUI_BINARY, {"--auto-checkpoint", dir.path()});
+            process.waitForFinished(60000);
+            codes << process.exitCode();
+            output += process.readAllStandardError();
+        }
+        setMode(dir.path() + "/cache", 0700);
+        QCOMPARE(codes, (QList<int> {0, 0}));
+        QVERIFY2(output.isEmpty(), output.constData());
+    }
+
+    // A restore whose own closing checkpoint misses something is still a completed restore (with
+    // Undo), and says so
+    void restoreWithIncompleteClosingCheckpoint_data()
+    {
+        QTest::addColumn<bool>("wholeFolder");
+        QTest::newRow("whole folder") << true;
+        QTest::newRow("files") << false;
+    }
+    void restoreWithIncompleteClosingCheckpoint()
+    {
+        QFETCH(bool, wholeFolder);
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/a.txt", "v1");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        writeFile(dir.path() + "/a.txt", "v2");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        Git::setFailRecordForTesting(true);
+        const bool ok = wholeFolder ? git.restoreFolder(one) : git.restoreFiles(one, {"a.txt"});
+        Git::setFailRecordForTesting(false);
+        QVERIFY2(ok, qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v1"));
+        QVERIFY(git.lastWarning().startsWith("The restore is done, but its checkpoint is not complete"));
+        QVERIFY(git.lastWarning().contains("permissions"));
     }
 
     // Through the helper: the steps of one restore need the caller's same lock, not a later one,
@@ -3021,8 +3238,8 @@ private slots:
         Git::setFailRecordForTesting(true);
         const Git::Result result = Git::autoCheckpoint(dir.path(), git.gitDir(), &message);
         Git::setFailRecordForTesting(false);
-        QCOMPARE(result, Git::Result::Created);
-        QVERIFY(!message.isEmpty());
+        QCOMPARE(result, Git::Result::Partial);
+        QVERIFY(message.contains("permissions"));
     }
 
     // ---- item 5, fifth round ----
@@ -3152,12 +3369,12 @@ private slots:
         QCOMPARE(git.createCheckpoint("readable"), Git::Result::Created);
         if (recordedUnlistable) {
             setMode(dir.path() + "/locked", 0300);
-            QCOMPARE(git.createCheckpoint("unlistable"), Git::Result::Created); // a permission change alone
+            QCOMPARE(git.createCheckpoint("unlistable"), Git::Result::Partial); // a permission change alone
         }
         const Checkpoint target = git.checkpoints().first();
         setMode(dir.path() + "/locked", 0300);
         writeFile(dir.path() + "/doc.txt", "second");
-        QCOMPARE(git.createCheckpoint("later"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("later"), Git::Result::Partial);
 
         const bool ok = git.restoreFolder(target);
         setMode(dir.path() + "/locked", 0700);
@@ -3271,7 +3488,7 @@ private slots:
         const Checkpoint one = git.checkpoints().first();
         writeFile(dir.path() + "/doc.txt", "second");
         setMode(dir.path() + "/sealed", 0200); // same bytes, other mode, unreadable
-        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Partial);
         const bool ok = git.restoreFolder(one);
         setMode(dir.path() + "/sealed", 0600);
         QVERIFY(!ok);

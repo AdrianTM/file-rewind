@@ -116,6 +116,8 @@ public:
     [[nodiscard]] QString lastError() const { return error; }
     [[nodiscard]] QString lastWarning() const { return warning; } // e.g. owners a restore did not set
     [[nodiscard]] bool lastAuthCancelled() const { return authCancelled; }
+    // The last checkpoint (saved or not) left something in its scope out: lastError()/lastWarning()
+    [[nodiscard]] bool incomplete() const { return incompleteSave; }
 
     [[nodiscard]] bool isProtected(); // has at least one checkpoint
     [[nodiscard]] QList<Checkpoint> checkpoints();
@@ -127,7 +129,8 @@ public:
     [[nodiscard]] QByteArray fileContent(const QString &id, const QString &path, bool *ok = nullptr);
     [[nodiscard]] qint64 storageSize();
 
-    enum class Result { Created, NothingToSave, Failed };
+    // Partial: a checkpoint was saved, but without some files or their permissions (lastError())
+    enum class Result { Created, Partial, NothingToSave, Failed };
     Result createCheckpoint(const QString &label, Checkpoint::Kind kind = Checkpoint::Kind::Manual,
                             const QStringList &files = {});
     // Both restore functions first save unsaved work as a safety checkpoint, so
@@ -154,6 +157,7 @@ public:
     // The lock holder a privileged restore belongs to (given by the helper, which verified it)
     void setLockHolder(const QString &token) { lockHolder = token; }
     static void setLockHolderForTesting(const QString &token); // pretend to be a later lock holder
+    static void setFailGitlinkCheckOnceForTesting(); // the next check of recorded projects fails
     static void setLockWaitForTesting(int milliseconds);
     static void setRootTrustCheckForTesting(int uid);  // apply the root-only checks, trusting uid (-1: off)
     // Nobody but root (or uid) can change any part of the path: no symlinks, no group/other write
@@ -166,7 +170,9 @@ public:
     [[nodiscard]] static QString displayLabel(const Checkpoint &checkpoint);
     [[nodiscard]] static QString protectingFolder(const QString &path);
     // Scheduled job: checkpoint folder if it still uses store (as root, store is required)
-    static Result autoCheckpoint(const QString &folder, const QString &store, QString *message);
+    // incomplete: something in the folder was left out (also when no new checkpoint was needed)
+    static Result autoCheckpoint(const QString &folder, const QString &store, QString *message,
+                                 bool *incomplete = nullptr);
     [[nodiscard]] static QString referenceName(const Checkpoint &checkpoint);
 
 private:
@@ -191,6 +197,7 @@ private:
     QStringList excludedProjects; // separate Git projects in the last checkpoint's scope
     QStringList uncertainProjects; // folders with a .git that could not be told apart
     bool projectsChecked {true};  // false: some folders could not be looked into for them
+    bool incompleteSave {false};
     QCryptographicHash::Algorithm objectHash {QCryptographicHash::Sha1}; // the store's object ids
 
     CmdResult git(const QStringList &args, const QByteArray &input = {});
@@ -210,6 +217,8 @@ private:
     bool projectRoots(const QStringList &files, QStringList *roots, QStringList *uncertain, bool *complete,
                       bool walk = true);
     bool checkNestedProjects(const Checkpoint &target, const QStringList &files);
+    [[nodiscard]] QString projectNotes() const;
+    bool checkGitlinks(bool scanComplete, const QStringList &selection);
     enum class MetaStatus { None, Ok, Failed };
     bool scanMetadata(Metadata *out);
     bool statPaths(const QList<QByteArray> &paths, Metadata *out);
