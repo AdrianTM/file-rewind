@@ -1,2 +1,5 @@
 #!/bin/bash
-eval "${*}"
+# Runs one command as root for restore-gui (started through pkexec).
+# The command and its arguments arrive as separate words and are run
+# directly, without being interpreted by a shell a second time.
+exec "$@"

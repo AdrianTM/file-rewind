@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Restore GUI Help</title>
+<style>
+  body { font-family: sans-serif; max-width: 46em; margin: 2em auto; padding: 0 1em; line-height: 1.5; }
+  h1 { font-size: 1.6em; }
+  h2 { font-size: 1.2em; margin-top: 1.8em; }
+  .tip { background: #eef5fd; border-left: 4px solid #3584e4; padding: 0.6em 1em; }
+  .warn { background: #fdf5e6; border-left: 4px solid #e5a50a; padding: 0.6em 1em; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #222; color: #ddd; }
+    .tip { background: #1f2c3d; }
+    .warn { background: #3a3020; }
+  }
+</style>
+</head>
+<body>
+<h1>Restore GUI</h1>
+<p>Restore GUI keeps <b>checkpoints</b> of a folder. A checkpoint is a saved copy of all the
+files in the folder at a moment in time. Later you can see what changed since then, and bring
+back earlier versions of your files, including files you deleted.</p>
+
+<h2>Getting started</h2>
+<ol>
+  <li>Click <b>Choose a folder…</b> and pick the folder you want to protect, for example
+      <i>Documents</i>.</li>
+  <li>Click <b>Create the first checkpoint</b>.</li>
+  <li>Work on your files as usual. When you reach a good moment (before a big change, or at the
+      end of the day), click <b>Create checkpoint…</b> and give it a name you will recognise,
+      such as “Before rewriting chapter 3”.</li>
+</ol>
+<p class="tip">Tip: set <b>Automatic checkpoints</b> at the bottom of the window to every hour,
+day or week. A checkpoint is only made when something changed, so this does not waste space.</p>
+
+<h2>Seeing what changed</h2>
+<p>The <b>History</b> list on the left shows your checkpoints, newest at the top.</p>
+<ul>
+  <li><b>Now</b> shows the changes you made since the last checkpoint.</li>
+  <li>Click an older checkpoint to see which files are different now compared with then:
+      <i>Changed</i>, <i>New since then</i> or <i>Deleted since then</i>.</li>
+  <li>Select a changed text file and click <b>Compare…</b> to see the lines that are different.</li>
+  <li>Click <b>Open checkpoint version</b> to look at a file as it was, without changing anything.
+      Right-click a file to save that old version under a new name instead.</li>
+</ul>
+
+<h2>Getting files back</h2>
+<ul>
+  <li>To bring back <b>some files</b>: select a checkpoint, tick the boxes next to the files and
+      click <b>Restore checked files</b>.</li>
+  <li>To put the <b>whole folder</b> back the way it was: select a checkpoint and click
+      <b>Restore whole folder…</b>. Files that did not exist then are removed, deleted files
+      come back and changed files return to their old version.</li>
+</ul>
+<p class="tip">Nothing is lost when you restore. Your files as they were just before are saved as
+a checkpoint first (“Before restoring…”), and the green message has an <b>Undo</b> button.</p>
+
+<h2>If the folder was deleted</h2>
+<p>Checkpoints are kept outside the folder, so they survive if the folder is deleted. Open the
+folder from <b>Change folder</b>; Restore GUI will say it no longer exists. Select a checkpoint and
+click <b>Restore whole folder…</b> to bring it back.</p>
+
+<h2>Where checkpoints are kept</h2>
+<p>Checkpoints of your own folders are kept in <code>~/.local/share/restore-gui</code>. System
+folders (ones you can't change without the administrator password) are kept in
+<code>/var/lib/restore-gui</code>, readable only by the administrator. Folders protected with
+older versions of this program keep their checkpoints in a hidden <code>.git</code> folder inside
+the folder.</p>
+<p class="warn">Checkpoints are on the same disk as your files. They let you undo changes and
+mistakes, but they are <b>not a backup</b>: if the disk breaks, both are lost. Also keep a copy of
+important files on another drive.</p>
+
+<h2>Removing checkpoints</h2>
+<p>Checkpoints use disk space; the amount is shown under the status line. To remove all of them,
+click the <b>⋮</b> button at the top right and choose <b>Delete all checkpoints of this
+folder…</b>. Your files are not touched.</p>
+
+<h2>For experienced users</h2>
+<p>Restore GUI uses <a href="https://git-scm.com">git</a>. Each folder's checkpoints are a git
+repository whose working tree is the folder. Restores never rewrite history: they add new commits,
+so every earlier state stays available.</p>
+</body>
+</html>

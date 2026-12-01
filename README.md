@@ -7,13 +7,14 @@ A Qt6-based application for managing Git-based checkpoints and restoring functio
 
 ## Features
 
-- **Git-based Snapshots**: Create and manage file checkpoints using Git
-- **Simple Interface**: User-friendly Qt6-based GUI requiring no Git knowledge
-- **Directory Tracking**: Monitor and track changes within any directory
-- **Easy Restoration**: Roll back to previous states with a single click
-- **Privilege Escalation**: Automatic privilege elevation when needed
-- **Internationalization**: Multi-language support with 10+ translations
-- **Cross-platform**: Works on Linux and other Unix-like systems
+- **Checkpoints of any folder**: save the state of all files in a folder, by hand or automatically (hourly, daily, weekly or at startup)
+- **Timeline of changes**: see what changed since any checkpoint, in plain words ("Changed", "New since then", "Deleted since then")
+- **Compare and peek**: view the changed lines of a text file, or open the old version of any file without restoring it
+- **Restore that can always be undone**: restore single files or the whole folder; the current state is saved first and an Undo button is offered
+- **Deleted folders can come back**: checkpoints are stored outside the folder
+- **No Git knowledge or setup**: no name/e-mail prompts, no Git terms in the interface
+- **System folders**: folders that need administrator rights are handled through polkit
+- **Internationalization**: multi-language support with 10+ translations
 
 ## Installation
 
@@ -59,14 +60,26 @@ sudo apt install restore-gui
 
 ## Usage
 
-1. Launch the application from the application menu or run `restore-gui` in terminal
-2. Select or navigate to the directory you want to track
-3. The application will initialize Git tracking if not already present
-4. Use the interface to:
-   - **Create Checkpoint**: Save the current state of files
-   - **View History**: Browse previous checkpoints
-   - **Restore Files**: Roll back to a previous state
-   - **Compare Changes**: See what has changed between checkpoints
+1. Launch the application from the application menu, or run `restore-gui [folder]` in a terminal
+2. Choose a folder and create the first checkpoint
+3. Create more checkpoints whenever you like (Ctrl+S), or turn on automatic checkpoints
+4. Select a checkpoint in the history to see what changed, compare files, open old versions, or restore
+
+See `docs/help.html` (installed to `/usr/share/doc/restore-gui/help.html`) for the user guide.
+
+### Where checkpoints are stored
+
+- Folders you can write to: `~/.local/share/restore-gui/<name>-<hash>.git`
+- System folders: `/var/lib/restore-gui/<name>-<hash>.git` (mode 0700, managed through pkexec)
+- Folders that already contain a `.git` directory (for example created by older versions) keep using it
+
+Each store is an ordinary Git repository whose work tree is the folder, so it can be inspected with
+`git --git-dir=<store> --work-tree=<folder> log`. Restores never rewrite history; they add commits.
+
+### Automatic checkpoints
+
+Scheduled checkpoints are cron entries (user crontab, or `/etc/cron.d/restore-gui` for system folders) that run
+`restore-gui --auto-checkpoint <folder>`, which saves a checkpoint only when something changed.
 
 **Note**: If you need more advanced Git options, use Git directly or other Git GUI programs.
 
@@ -82,7 +95,7 @@ sudo apt install restore-gui
 
 ### Code Style
 - Modern C++20 with Qt6 framework
-- Header guards using `#pragma once`
+- Traditional `#ifndef` header guards (`cmd.h` uses `#pragma once`)
 - Member variables use camelCase
 
 ### Contributing

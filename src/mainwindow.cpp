@@ -1,7 +1,7 @@
 /**********************************************************************
  *  mainwindow.cpp
  **********************************************************************
- * Copyright (C) 2023 MX Authors
+ * Copyright (C) 2023-2026 MX Authors
  *
  * Authors: Adrian
  *          MX Linux <http://mxlinux.org>
@@ -20,682 +20,1608 @@
  * along with this package. If not, see <http://www.gnu.org/licenses/>.
  **********************************************************************/
 #include "mainwindow.h"
-#include "ui_mainwindow.h"
 
-#include <QDebug>
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QCommandLineParser>
+#include <QDesktopServices>
+#include <QDialogButtonBox>
 #include <QDirIterator>
-#include <QPair>
-#include <QTextBlock>
-#include <QTextStream>
-#include <QtWidgets>
+#include <QElapsedTimer>
+#include <QFileDialog>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMenu>
+#include <QMessageBox>
+#include <QMimeDatabase>
+#include <QPainter>
+#include <QPushButton>
+#include <QScreen>
+#include <QSet>
+#include <QShortcut>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QStandardPaths>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QUrl>
+#include <QVBoxLayout>
 
 #include "about.h"
+#include "schedule.h"
+#include "widgets.h"
 
-MainWindow::MainWindow(const QCommandLineParser &arg_parser, QWidget *parent)
-    : QDialog(parent),
-      ui(new Ui::MainWindow),
-      git(new Git(this))
+namespace
 {
-    ui->setupUi(this);
-    const auto &arg_list = arg_parser.positionalArguments();
-    if (!arg_list.empty() && QFileInfo::exists(arg_list.first())) {
-        currentDir.setPath(arg_list.first());
+enum ChangeRole : int { PathRole = Qt::UserRole, IndexRole };
+
+constexpr int maxRecentFolders = 12;
+constexpr qint64 largeFolderFiles = 5000;
+constexpr qint64 largeFolderBytes = 2LL * 1024 * 1024 * 1024;
+
+QColor kindColor(FileChange::Kind kind)
+{
+    const bool dark = isDarkPalette();
+    switch (kind) {
+    case FileChange::Kind::Added:
+        return dark ? QColor(0x57, 0xe3, 0x89) : QColor(0x1a, 0x7f, 0x37);
+    case FileChange::Kind::Deleted:
+        return dark ? QColor(0xff, 0x7b, 0x72) : QColor(0xc0, 0x1c, 0x28);
+    case FileChange::Kind::Modified:
+        break;
     }
+    return dark ? QColor(0x78, 0xae, 0xed) : QColor(0x1c, 0x71, 0xd8);
+}
 
-    setWindowFlags(Qt::Window); // Enable window controls
+QPixmap dotPixmap(const QColor &color, int size = 12)
+{
+    const qreal ratio = qApp->devicePixelRatio();
+    QPixmap pixmap(QSize(size, size) * ratio);
+    pixmap.setDevicePixelRatio(ratio);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(color);
+    painter.drawEllipse(QRectF(1, 1, size - 2, size - 2));
+    return pixmap;
+}
 
-    // Restore window geometry
-    const QSize size = this->size();
-    if (settings.contains(QStringLiteral("geometry"))) {
-        restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
-        if (this->isMaximized()) { // add option to resize if maximized
-            this->resize(size);
-            centerWindow();
+QIcon iconForFile(const QString &path)
+{
+    static QMimeDatabase db;
+    const QMimeType type = db.mimeTypeForFile(path, QMimeDatabase::MatchExtension);
+    QIcon icon = QIcon::fromTheme(type.iconName());
+    if (icon.isNull()) {
+        icon = QIcon::fromTheme(type.genericIconName());
+    }
+    if (icon.isNull()) {
+        icon = QApplication::style()->standardIcon(QStyle::SP_FileIcon);
+    }
+    return icon;
+}
+
+QIcon folderThemeIcon()
+{
+    return QIcon::fromTheme(QStringLiteral("folder"), QApplication::style()->standardIcon(QStyle::SP_DirIcon));
+}
+
+// /home/me/Documents -> ~/Documents
+QString prettyPath(const QString &path)
+{
+    const QString home = QDir::homePath();
+    if (path == home) {
+        return QStringLiteral("~");
+    }
+    return path.startsWith(home + '/') ? '~' + path.mid(home.length()) : path;
+}
+
+QString folderLabel(const QString &path)
+{
+    const QString name = QFileInfo(path).fileName();
+    return (name.isEmpty() ? path : name) + QStringLiteral("  —  ") + prettyPath(path);
+}
+
+QString htmlEscape(const QString &text)
+{
+    return text.toHtmlEscaped();
+}
+
+struct FolderStats {
+    qint64 files {0};
+    qint64 bytes {0};
+    bool incomplete {false};
+};
+
+// Quick look at how big a folder is, giving up after a moment on huge trees
+FolderStats scanFolder(const QString &path, int maxMs = 1500)
+{
+    FolderStats stats;
+    QElapsedTimer timer;
+    timer.start();
+    QDirIterator it(path, QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        ++stats.files;
+        stats.bytes += it.fileInfo().size();
+        if ((stats.files & 0xff) == 0 && timer.elapsed() > maxMs) {
+            stats.incomplete = true;
+            break;
         }
     }
+    return stats;
+}
 
-    setConnections();
+QPushButton *primaryButton(const QString &text, QWidget *parent)
+{
+    auto *button = new QPushButton(text, parent);
+    button->setObjectName(QStringLiteral("primary"));
+    button->setCursor(Qt::PointingHandCursor);
+    return button;
+}
 
-    if (!checkGitConfig()) {
-        QTimer::singleShot(0, this, [this] { QApplication::exit(1); });
-        return;
+const QString primaryStyle = QStringLiteral(
+    "QPushButton#primary { background: palette(highlight); color: palette(highlighted-text);"
+    " border: 1px solid palette(highlight); border-radius: 5px; padding: 6px 18px; font-weight: bold; }"
+    "QPushButton#primary:hover { background: palette(link); border-color: palette(link); }"
+    "QPushButton#primary:disabled { background: palette(midlight); color: palette(mid); border-color: palette(mid); }");
+} // namespace
+
+MainWindow::MainWindow(const QCommandLineParser &argParser, QWidget *parent)
+    : QMainWindow(parent)
+{
+    setWindowTitle(tr("Restore GUI"));
+    buildUi();
+    setupShortcuts();
+
+    if (settings.contains(QStringLiteral("geometry"))) {
+        restoreGeometry(settings.value(QStringLiteral("geometry")).toByteArray());
+    } else {
+        resize(1000, 680);
+        if (const QScreen *screen = QApplication::primaryScreen()) {
+            move(screen->availableGeometry().center() - rect().center());
+        }
     }
-    setup();
+    if (settings.contains(QStringLiteral("splitter"))) {
+        splitter->restoreState(settings.value(QStringLiteral("splitter")).toByteArray());
+    }
+
+    const QStringList args = argParser.positionalArguments();
+    QString start;
+    if (!args.isEmpty()) {
+        start = QFileInfo(args.first()).absoluteFilePath();
+    } else {
+        start = settings.value(QStringLiteral("lastFolder")).toString();
+    }
+    if (!start.isEmpty() && (QFileInfo(start).isDir() || Git(start).isProtected())) {
+        openFolder(start);
+    } else {
+        header->hide();
+        pages->setCurrentIndex(WelcomePage);
+        populateRecentList();
+    }
 }
 
 MainWindow::~MainWindow()
 {
     settings.setValue(QStringLiteral("geometry"), saveGeometry());
-    delete git;
-    delete ui;
+    settings.setValue(QStringLiteral("splitter"), splitter->saveState());
 }
 
-bool MainWindow::checkGitConfig()
+// ---------------------------------------------------------------------------
+// Building the interface
+
+void MainWindow::buildUi()
 {
-    QString user = git->getUserGit();
-    QString email = git->getEmailGit();
+    setStyleSheet(primaryStyle);
+    auto *central = new QWidget(this);
+    auto *layout = new QVBoxLayout(central);
+    layout->setContentsMargins(12, 12, 12, 10);
+    layout->setSpacing(10);
 
-    if (user.isEmpty() || email.isEmpty()) {
-        bool inputAccepted = false;
+    header = buildHeader();
+    layout->addWidget(header);
 
-        while (user.isEmpty()) {
-            QString name = QInputDialog::getText(this, tr("Git Configuration"), tr("Enter your name:"),
-                                                 QLineEdit::Normal, "", &inputAccepted);
-            if (inputAccepted && !name.isEmpty()) {
-                git->setUserGit(name);
-                user = name;
-            } else {
-                break;
+    notification = new NotificationBar(central);
+    layout->addWidget(notification);
+
+    pages = new QStackedWidget(central);
+    pages->addWidget(buildWelcomePage());
+    pages->addWidget(buildUnprotectedPage());
+    pages->addWidget(buildHistoryPage());
+    layout->addWidget(pages, 1);
+
+    layout->addWidget(buildFooter());
+    setCentralWidget(central);
+}
+
+QWidget *MainWindow::buildHeader()
+{
+    auto *frame = new QWidget(this);
+    auto *layout = new QHBoxLayout(frame);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(12);
+
+    folderIcon = new QLabel(frame);
+    folderIcon->setPixmap(folderThemeIcon().pixmap(40, 40));
+    layout->addWidget(folderIcon);
+
+    auto *names = new QVBoxLayout;
+    names->setSpacing(0);
+    folderName = new QLabel(frame);
+    folderName->setTextFormat(Qt::PlainText);
+    QFont big = folderName->font();
+    big.setPointSizeF(big.pointSizeF() * 1.45);
+    big.setBold(true);
+    folderName->setFont(big);
+    folderPath = new ElidedLabel(frame);
+    QPalette dim = folderPath->palette();
+    dim.setColor(QPalette::WindowText, dim.color(QPalette::PlaceholderText));
+    folderPath->setPalette(dim);
+    names->addWidget(folderName);
+    names->addWidget(folderPath);
+    layout->addLayout(names, 1);
+
+    pushChangeFolder = new QPushButton(folderThemeIcon(), tr("Change folder"), frame);
+    auto *folderMenu = new QMenu(pushChangeFolder);
+    connect(folderMenu, &QMenu::aboutToShow, this, &MainWindow::populateFolderMenu);
+    pushChangeFolder->setMenu(folderMenu);
+    layout->addWidget(pushChangeFolder);
+
+    pushMore = new QToolButton(frame);
+    pushMore->setText(QStringLiteral("⋮"));
+    pushMore->setToolTip(tr("More options"));
+    pushMore->setPopupMode(QToolButton::InstantPopup);
+    pushMore->setAutoRaise(true);
+    pushMore->setStyleSheet(QStringLiteral("QToolButton::menu-indicator { image: none; width: 0; }"));
+    QFont moreFont = pushMore->font();
+    moreFont.setPointSizeF(moreFont.pointSizeF() * 1.4);
+    moreFont.setBold(true);
+    pushMore->setFont(moreFont);
+    auto *moreMenu = new QMenu(pushMore);
+    moreMenu->addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), tr("Refresh"), this, &MainWindow::refresh);
+    moreMenu->addAction(folderThemeIcon(), tr("Open folder in file manager"), this, [this] {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(git.folder()));
+    });
+    moreMenu->addSeparator();
+    moreMenu->addAction(QIcon::fromTheme(QStringLiteral("edit-delete")), tr("Delete all checkpoints of this folder…"),
+                        this, &MainWindow::deleteAllCheckpoints);
+    pushMore->setMenu(moreMenu);
+    layout->addWidget(pushMore);
+    return frame;
+}
+
+QWidget *MainWindow::buildWelcomePage()
+{
+    auto *page = new QWidget(this);
+    auto *outer = new QVBoxLayout(page);
+    outer->addStretch(1);
+
+    auto *box = new QWidget(page);
+    box->setMaximumWidth(620);
+    auto *layout = new QVBoxLayout(box);
+    layout->setSpacing(14);
+
+    auto *logo = new QLabel(box);
+    logo->setPixmap(QIcon(QStringLiteral(":/icons/images/logo.svg")).pixmap(72, 72));
+    logo->setAlignment(Qt::AlignCenter);
+    layout->addWidget(logo);
+
+    auto *title = new QLabel(tr("Keep earlier versions of your files"), box);
+    QFont big = title->font();
+    big.setPointSizeF(big.pointSizeF() * 1.6);
+    big.setBold(true);
+    title->setFont(big);
+    title->setAlignment(Qt::AlignCenter);
+    title->setWordWrap(true);
+    layout->addWidget(title);
+
+    auto *text = new QLabel(tr("Choose a folder, for example your Documents. Restore GUI saves checkpoints of it: "
+                               "copies of every file at a moment in time. Later you can see what changed and bring "
+                               "back earlier versions, even of files you deleted."),
+                            box);
+    text->setWordWrap(true);
+    text->setAlignment(Qt::AlignCenter);
+    layout->addWidget(text);
+
+    auto *choose = primaryButton(tr("Choose a folder…"), box);
+    connect(choose, &QPushButton::clicked, this, &MainWindow::chooseFolder);
+    auto *row = new QHBoxLayout;
+    row->addStretch();
+    row->addWidget(choose);
+    row->addStretch();
+    layout->addLayout(row);
+
+    labelRecent = new QLabel(tr("Or pick one of these:"), box);
+    layout->addWidget(labelRecent);
+    listRecent = new QListWidget(box);
+    listRecent->setIconSize(QSize(24, 24));
+    listRecent->setMaximumHeight(200);
+    listRecent->setTextElideMode(Qt::ElideMiddle);
+    listRecent->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    listRecent->setCursor(Qt::PointingHandCursor);
+    connect(listRecent, &QListWidget::itemActivated, this,
+            [this](QListWidgetItem *item) { openFolder(item->data(Qt::UserRole).toString()); });
+    connect(listRecent, &QListWidget::itemClicked, this,
+            [this](QListWidgetItem *item) { openFolder(item->data(Qt::UserRole).toString()); });
+    layout->addWidget(listRecent);
+
+    auto *center = new QHBoxLayout;
+    center->addStretch();
+    center->addWidget(box, 3);
+    center->addStretch();
+    outer->addLayout(center);
+    outer->addStretch(2);
+    return page;
+}
+
+QWidget *MainWindow::buildUnprotectedPage()
+{
+    auto *page = new QWidget(this);
+    auto *outer = new QVBoxLayout(page);
+    outer->addStretch(1);
+
+    auto *box = new QWidget(page);
+    box->setMaximumWidth(620);
+    auto *layout = new QVBoxLayout(box);
+    layout->setSpacing(14);
+
+    labelUnprotectedTitle = new QLabel(box);
+    labelUnprotectedTitle->setTextFormat(Qt::PlainText);
+    QFont big = labelUnprotectedTitle->font();
+    big.setPointSizeF(big.pointSizeF() * 1.4);
+    big.setBold(true);
+    labelUnprotectedTitle->setFont(big);
+    labelUnprotectedTitle->setWordWrap(true);
+    labelUnprotectedTitle->setAlignment(Qt::AlignCenter);
+    layout->addWidget(labelUnprotectedTitle);
+
+    auto *text = new QLabel(tr("A checkpoint is a saved copy of all the files in this folder as they are right now. "
+                               "After the first checkpoint you can see what changed, and bring back earlier "
+                               "versions of files, even ones you deleted."),
+                            box);
+    text->setWordWrap(true);
+    text->setAlignment(Qt::AlignCenter);
+    layout->addWidget(text);
+
+    labelFolderStats = new QLabel(box);
+    labelFolderStats->setAlignment(Qt::AlignCenter);
+    labelFolderStats->setWordWrap(true);
+    layout->addWidget(labelFolderStats);
+
+    pushFirstCheckpoint = primaryButton(tr("Create the first checkpoint"), box);
+    connect(pushFirstCheckpoint, &QPushButton::clicked, this, &MainWindow::createFirstCheckpoint);
+    auto *row = new QHBoxLayout;
+    row->addStretch();
+    row->addWidget(pushFirstCheckpoint);
+    row->addStretch();
+    layout->addLayout(row);
+
+    auto *note = new QLabel(tr("<small>Your files are not changed. Checkpoints are kept in a separate place on this "
+                               "computer, so they don't protect against a broken disk: for that, also keep a copy "
+                               "of your files on another drive.</small>"),
+                            box);
+    note->setWordWrap(true);
+    note->setAlignment(Qt::AlignCenter);
+    QPalette dim = note->palette();
+    dim.setColor(QPalette::WindowText, dim.color(QPalette::PlaceholderText));
+    note->setPalette(dim);
+    layout->addWidget(note);
+
+    auto *center = new QHBoxLayout;
+    center->addStretch();
+    center->addWidget(box, 3);
+    center->addStretch();
+    outer->addLayout(center);
+    outer->addStretch(2);
+    return page;
+}
+
+QWidget *MainWindow::buildHistoryPage()
+{
+    auto *page = new QWidget(this);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(10);
+
+    // Status row: are there unsaved changes?
+    auto *statusRow = new QHBoxLayout;
+    statusRow->setSpacing(10);
+    statusDot = new QLabel(page);
+    statusText = new QLabel(page);
+    statusText->setTextFormat(Qt::RichText);
+    statusText->setWordWrap(true);
+    pushCreate = primaryButton(tr("Create checkpoint…"), page);
+    pushCreate->setToolTip(tr("Save the current state of all files in this folder (Ctrl+S)"));
+    connect(pushCreate, &QPushButton::clicked, this, &MainWindow::createCheckpoint);
+    statusRow->addWidget(statusDot, 0, Qt::AlignVCenter);
+    statusRow->addWidget(statusText, 1);
+    statusRow->addWidget(pushCreate);
+    layout->addLayout(statusRow);
+
+    splitter = new QSplitter(Qt::Horizontal, page);
+    splitter->setChildrenCollapsible(false);
+
+    // Left: timeline
+    auto *left = new QWidget(splitter);
+    auto *leftLayout = new QVBoxLayout(left);
+    leftLayout->setContentsMargins(0, 0, 0, 0);
+    auto *historyLabel = new QLabel(tr("<b>History</b>"), left);
+    leftLayout->addWidget(historyLabel);
+    timeline = new QListWidget(left);
+    timeline->setItemDelegate(new TimelineDelegate(timeline));
+    timeline->setUniformItemSizes(false);
+    timeline->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    timeline->setMinimumWidth(250);
+    connect(timeline, &QListWidget::currentRowChanged, this, &MainWindow::showChangesForSelection);
+    leftLayout->addWidget(timeline);
+    splitter->addWidget(left);
+
+    // Right: what is different
+    auto *right = new QWidget(splitter);
+    auto *rightLayout = new QVBoxLayout(right);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+    changesTitle = new QLabel(right);
+    changesTitle->setTextFormat(Qt::RichText);
+    changesTitle->setWordWrap(true);
+    rightLayout->addWidget(changesTitle);
+
+    changesTree = new QTreeWidget(right);
+    changesTree->setColumnCount(3);
+    changesTree->setHeaderLabels({tr("File"), tr("What happened"), tr("In folder")});
+    changesTree->setRootIsDecorated(false);
+    changesTree->setUniformRowHeights(true);
+    changesTree->setIconSize(QSize(20, 20));
+    changesTree->setContextMenuPolicy(Qt::CustomContextMenu);
+    changesTree->header()->setSortIndicator(-1, Qt::AscendingOrder); // keep folder order until a header is clicked
+    changesTree->setSortingEnabled(true);
+    changesTree->header()->setStretchLastSection(true);
+    changesTree->header()->setSectionResizeMode(0, QHeaderView::Interactive);
+    changesTree->setColumnWidth(0, 260);
+    changesTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    connect(changesTree, &QTreeWidget::customContextMenuRequested, this, &MainWindow::changesContextMenu);
+    connect(changesTree, &QTreeWidget::itemActivated, this, &MainWindow::changeActivated);
+    connect(changesTree, &QTreeWidget::itemChanged, this, &MainWindow::updateActions);
+    connect(changesTree, &QTreeWidget::currentItemChanged, this, &MainWindow::updateActions);
+    rightLayout->addWidget(changesTree, 1);
+
+    auto *actions = new QHBoxLayout;
+    pushCompare = new QPushButton(QIcon::fromTheme(QStringLiteral("document-preview")), tr("Compare…"), right);
+    pushCompare->setToolTip(tr("Show what is different in the selected file"));
+    pushOpenOld = new QPushButton(QIcon::fromTheme(QStringLiteral("document-open")), tr("Open checkpoint version"),
+                                  right);
+    pushOpenOld->setToolTip(tr("Look at the selected file as it was in the checkpoint, without restoring it"));
+    pushRestoreFiles = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-undo")), tr("Restore checked files"),
+                                       right);
+    pushRestoreFolder = new QPushButton(QIcon::fromTheme(QStringLiteral("document-revert")),
+                                        tr("Restore whole folder…"), right);
+    connect(pushCompare, &QPushButton::clicked, this, &MainWindow::compareSelected);
+    connect(pushOpenOld, &QPushButton::clicked, this, &MainWindow::openCheckpointVersion);
+    connect(pushRestoreFiles, &QPushButton::clicked, this, &MainWindow::restoreCheckedFiles);
+    connect(pushRestoreFolder, &QPushButton::clicked, this, &MainWindow::restoreWholeFolder);
+    actions->addWidget(pushCompare);
+    actions->addWidget(pushOpenOld);
+    actions->addStretch();
+    actions->addWidget(pushRestoreFiles);
+    actions->addWidget(pushRestoreFolder);
+    rightLayout->addLayout(actions);
+    splitter->addWidget(right);
+
+    splitter->setStretchFactor(0, 2);
+    splitter->setStretchFactor(1, 3);
+    layout->addWidget(splitter, 1);
+    return page;
+}
+
+QWidget *MainWindow::buildFooter()
+{
+    auto *footer = new QWidget(this);
+    auto *layout = new QHBoxLayout(footer);
+    layout->setContentsMargins(0, 0, 0, 0);
+
+    labelSchedule = new QLabel(tr("Automatic checkpoints:"), footer);
+    comboSchedule = new QComboBox(footer);
+    comboSchedule->addItem(tr("Off"), int(Schedule::Frequency::Off));
+    comboSchedule->addItem(tr("Every hour"), int(Schedule::Frequency::Hourly));
+    comboSchedule->addItem(tr("Every day"), int(Schedule::Frequency::Daily));
+    comboSchedule->addItem(tr("Every week"), int(Schedule::Frequency::Weekly));
+    comboSchedule->addItem(tr("When the computer starts"), int(Schedule::Frequency::AtStartup));
+    comboSchedule->setToolTip(tr("Save a checkpoint regularly, but only when something changed"));
+    labelSchedule->setBuddy(comboSchedule);
+    connect(comboSchedule, &QComboBox::activated, this, &MainWindow::scheduleChanged);
+    scheduleBox = new QWidget(footer);
+    auto *scheduleLayout = new QHBoxLayout(scheduleBox);
+    scheduleLayout->setContentsMargins(0, 0, 0, 0);
+    scheduleLayout->addWidget(labelSchedule);
+    scheduleLayout->addWidget(comboSchedule);
+    scheduleBox->hide();
+    layout->addWidget(scheduleBox);
+    layout->addStretch();
+
+    auto *pushHelp = new QPushButton(QIcon::fromTheme(QStringLiteral("help-contents")), tr("Help"), footer);
+    auto *pushAbout = new QPushButton(QIcon::fromTheme(QStringLiteral("help-about")), tr("About…"), footer);
+    auto *pushClose = new QPushButton(QIcon::fromTheme(QStringLiteral("window-close")), tr("Close"), footer);
+    connect(pushHelp, &QPushButton::clicked, this, &MainWindow::showHelp);
+    connect(pushAbout, &QPushButton::clicked, this, &MainWindow::showAbout);
+    connect(pushClose, &QPushButton::clicked, this, &MainWindow::close);
+    layout->addWidget(pushHelp);
+    layout->addWidget(pushAbout);
+    layout->addWidget(pushClose);
+    return footer;
+}
+
+void MainWindow::setupShortcuts()
+{
+    connect(new QShortcut(QKeySequence::Save, this), &QShortcut::activated, this, [this] {
+        if (pages->currentIndex() == HistoryPage && pushCreate->isEnabled()) {
+            createCheckpoint();
+        }
+    });
+    connect(new QShortcut(QKeySequence::Refresh, this), &QShortcut::activated, this, &MainWindow::refresh);
+    connect(new QShortcut(QKeySequence::Open, this), &QShortcut::activated, this, &MainWindow::chooseFolder);
+    connect(new QShortcut(QKeySequence::HelpContents, this), &QShortcut::activated, this, &MainWindow::showHelp);
+    connect(new QShortcut(QKeySequence::Quit, this), &QShortcut::activated, this, &MainWindow::close);
+}
+
+// ---------------------------------------------------------------------------
+// Showing state
+
+void MainWindow::openFolder(const QString &path)
+{
+    notification->clear();
+    git.setFolder(path);
+    settings.setValue(QStringLiteral("lastFolder"), git.folder());
+    addRecentFolder(git.folder());
+
+    header->show();
+    const QString name = QFileInfo(git.folder()).fileName();
+    folderName->setText(name.isEmpty() ? git.folder() : name);
+    folderPath->setFullText(prettyPath(git.folder()));
+    folderIcon->setPixmap(folderThemeIcon().pixmap(40, 40));
+
+    if (git.needsElevation()) {
+        notification->showMessage(NotificationBar::Type::Info,
+                                  tr("This is a system folder. You will be asked for the administrator password."));
+    }
+    lastRefresh = {};
+    refresh();
+}
+
+void MainWindow::refresh()
+{
+    if (git.folder().isEmpty() || busy) {
+        return;
+    }
+    const QString selectedId = nowSelected() ? QString() : (targetCheckpoint() ? targetCheckpoint()->id : QString());
+    setBusy(true, false);
+    checkpointList = git.checkpoints();
+    unsaved = checkpointList.isEmpty() ? QList<FileChange>() : git.unsavedChanges();
+    setBusy(false, false);
+    lastRefresh = QDateTime::currentDateTime();
+
+    if (git.lastAuthCancelled()) {
+        notification->showMessage(NotificationBar::Type::Warning,
+                                  tr("This folder belongs to the system, so the administrator password is needed "
+                                     "to see its checkpoints."),
+                                  tr("Try again"), [this] { refresh(); });
+    }
+
+    updateSchedule();
+    scheduleBox->setVisible(!checkpointList.isEmpty());
+    if (checkpointList.isEmpty()) {
+        showUnprotectedPage();
+        return;
+    }
+    pages->setCurrentIndex(HistoryPage);
+    if (!git.folderExists()) {
+        notification->showMessage(NotificationBar::Type::Warning,
+                                  tr("<b>This folder no longer exists.</b> It was deleted or moved. Select a "
+                                     "checkpoint and click “Restore whole folder” to bring it back."));
+    }
+    updateStatus();
+    populateTimeline(selectedId);
+}
+
+void MainWindow::showUnprotectedPage()
+{
+    pages->setCurrentIndex(UnprotectedPage);
+    labelUnprotectedTitle->setText(tr("“%1” is not protected yet").arg(folderName->text()));
+    if (!git.folderExists()) {
+        labelFolderStats->setText(tr("This folder does not exist."));
+        pushFirstCheckpoint->setEnabled(false);
+        return;
+    }
+    pushFirstCheckpoint->setEnabled(true);
+    QApplication::setOverrideCursor(Qt::BusyCursor);
+    const FolderStats stats = scanFolder(git.folder());
+    QApplication::restoreOverrideCursor();
+    const QString size = formatSize(stats.bytes);
+    if (stats.incomplete) {
+        labelFolderStats->setText(tr("This folder is large: more than %1 files (%2).")
+                                      .arg(locale().toString(stats.files), size));
+    } else {
+        labelFolderStats->setText(tr("This folder has %n file(s) (%1).", nullptr, int(stats.files)).arg(size));
+    }
+}
+
+void MainWindow::updateStatus()
+{
+    const Checkpoint &latest = checkpointList.first();
+    const QString last = tr("Last checkpoint: “%1”, %2")
+                             .arg(htmlEscape(Git::displayLabel(latest)), relativeTime(latest.when));
+    const QString size = formatSize(git.storageSize());
+    const QString details = QStringLiteral("<br><small>%1 · %2</small>")
+                                .arg(last, tr("checkpoints use %1 of disk space").arg(size));
+    if (!git.folderExists()) {
+        statusDot->setPixmap(dotPixmap(kindColor(FileChange::Kind::Deleted)));
+        statusText->setText(QStringLiteral("<b>%1</b>").arg(tr("Folder not found")) + details);
+        pushCreate->setEnabled(false);
+        pushCreate->setToolTip(tr("The folder does not exist"));
+    } else if (!unsaved.isEmpty()) {
+        statusDot->setPixmap(dotPixmap(QColor(0xe5, 0xa5, 0x0a)));
+        statusText->setText(
+            QStringLiteral("<b>%1</b>").arg(tr("%n change(s) not saved in a checkpoint yet", nullptr, int(unsaved.size())))
+            + details);
+        pushCreate->setEnabled(true);
+        pushCreate->setToolTip(tr("Save the current state of all files in this folder (Ctrl+S)"));
+    } else {
+        statusDot->setPixmap(dotPixmap(QColor(0x2e, 0xc2, 0x7e)));
+        statusText->setText(QStringLiteral("<b>%1</b>").arg(tr("Everything is saved")) + details);
+        pushCreate->setEnabled(false);
+        pushCreate->setToolTip(tr("Nothing changed since the last checkpoint"));
+    }
+}
+
+QString MainWindow::dayHeading(const QDate &date) const
+{
+    const QDate today = QDate::currentDate();
+    if (date == today) {
+        return tr("Today");
+    }
+    if (date == today.addDays(-1)) {
+        return tr("Yesterday");
+    }
+    if (date > today.addDays(-7)) {
+        return tr("Earlier this week");
+    }
+    if (date.year() == today.year()) {
+        return locale().standaloneMonthName(date.month());
+    }
+    return locale().standaloneMonthName(date.month()) + ' ' + QString::number(date.year());
+}
+
+QString MainWindow::relativeTime(const QDateTime &when) const
+{
+    const qint64 secs = when.secsTo(QDateTime::currentDateTime());
+    if (secs < 60) {
+        return tr("just now");
+    }
+    if (secs < 3600) {
+        return tr("%n minute(s) ago", nullptr, int(secs / 60));
+    }
+    if (secs < 86400) {
+        return tr("%n hour(s) ago", nullptr, int(secs / 3600));
+    }
+    const qint64 days = when.date().daysTo(QDate::currentDate());
+    if (days < 31) {
+        return tr("%n day(s) ago", nullptr, int(days));
+    }
+    return locale().toString(when.date(), QLocale::ShortFormat);
+}
+
+QString MainWindow::checkpointSubtitle(const Checkpoint &checkpoint) const
+{
+    const QDate date = checkpoint.when.date();
+    QString text = locale().toString(checkpoint.when.time(), QLocale::ShortFormat);
+    if (date.daysTo(QDate::currentDate()) >= 2) {
+        text = locale().toString(date, QStringLiteral("ddd d MMM")) + QStringLiteral(", ") + text;
+    } else {
+        text += QStringLiteral(" · ") + relativeTime(checkpoint.when);
+    }
+    switch (checkpoint.kind) {
+    case Checkpoint::Kind::Scheduled:
+        text += QStringLiteral(" · ") + tr("automatic");
+        break;
+    case Checkpoint::Kind::Safety:
+        text += QStringLiteral(" · ") + tr("saved before a restore");
+        break;
+    case Checkpoint::Kind::Restore:
+        text += QStringLiteral(" · ") + tr("restore");
+        break;
+    case Checkpoint::Kind::Manual:
+        break;
+    }
+    return text;
+}
+
+void MainWindow::populateTimeline(const QString &selectId)
+{
+    QSignalBlocker blocker(timeline);
+    timeline->clear();
+
+    auto *now = new QListWidgetItem(tr("Now"), timeline);
+    now->setData(TimelineRole::Type, int(TimelineType::Now));
+    now->setData(TimelineRole::IsFirst, true);
+    now->setData(TimelineRole::Highlight, !unsaved.isEmpty());
+    if (!git.folderExists()) {
+        now->setData(TimelineRole::Subtitle, tr("Folder not found"));
+    } else {
+        now->setData(TimelineRole::Subtitle, unsaved.isEmpty()
+                                                 ? tr("Same as the last checkpoint")
+                                                 : tr("%n unsaved change(s)", nullptr, int(unsaved.size())));
+    }
+
+    QString lastHeading;
+    int selectRow = 0;
+    QListWidgetItem *lastItem = now;
+    for (int i = 0; i < checkpointList.size(); ++i) {
+        const Checkpoint &checkpoint = checkpointList.at(i);
+        const QString heading = dayHeading(checkpoint.when.date());
+        if (heading != lastHeading) {
+            auto *item = new QListWidgetItem(heading, timeline);
+            item->setData(TimelineRole::Type, int(TimelineType::Header));
+            item->setFlags(Qt::ItemIsEnabled);
+            lastHeading = heading;
+        }
+        auto *item = new QListWidgetItem(Git::displayLabel(checkpoint), timeline);
+        item->setData(TimelineRole::Type, int(TimelineType::Checkpoint));
+        item->setData(TimelineRole::Subtitle, checkpointSubtitle(checkpoint));
+        item->setData(TimelineRole::Kind, int(checkpoint.kind));
+        item->setData(TimelineRole::Index, i);
+        item->setToolTip(locale().toString(checkpoint.when, QLocale::LongFormat));
+        if (checkpoint.id == selectId) {
+            selectRow = timeline->row(item);
+        }
+        lastItem = item;
+    }
+    lastItem->setData(TimelineRole::IsLast, true);
+    timeline->setCurrentRow(selectRow);
+    blocker.unblock();
+    showChangesForSelection();
+}
+
+bool MainWindow::nowSelected() const
+{
+    const QListWidgetItem *item = timeline ? timeline->currentItem() : nullptr;
+    return !item || TimelineType(item->data(TimelineRole::Type).toInt()) == TimelineType::Now;
+}
+
+// The checkpoint that "Restore" would bring back: the selected one, or the
+// latest one when "Now" is selected
+std::optional<Checkpoint> MainWindow::targetCheckpoint() const
+{
+    if (checkpointList.isEmpty()) {
+        return std::nullopt;
+    }
+    const QListWidgetItem *item = timeline->currentItem();
+    if (!item || TimelineType(item->data(TimelineRole::Type).toInt()) != TimelineType::Checkpoint) {
+        return checkpointList.first();
+    }
+    const int index = item->data(TimelineRole::Index).toInt();
+    if (index < 0 || index >= checkpointList.size()) {
+        return std::nullopt;
+    }
+    return checkpointList.at(index);
+}
+
+void MainWindow::showChangesForSelection()
+{
+    const QListWidgetItem *item = timeline->currentItem();
+    if (item && TimelineType(item->data(TimelineRole::Type).toInt()) == TimelineType::Header) {
+        // Headings can't be selected; move to the checkpoint below
+        timeline->setCurrentRow(timeline->currentRow() + 1);
+        return;
+    }
+    const auto target = targetCheckpoint();
+    if (!target) {
+        return;
+    }
+
+    // Keep ticks and the selected file when the same list is shown again (e.g. after a refresh)
+    const QString key = nowSelected() ? QStringLiteral("now") : target->id;
+    QSet<QString> keepChecked;
+    QString keepCurrent;
+    if (key == shownKey) {
+        for (int i = 0; i < changesTree->topLevelItemCount(); ++i) {
+            const QTreeWidgetItem *row = changesTree->topLevelItem(i);
+            if (row->checkState(0) == Qt::Checked) {
+                keepChecked.insert(row->data(0, PathRole).toString());
             }
         }
-
-        while (email.isEmpty()) {
-            QString emailInput = QInputDialog::getText(this, tr("Git Configuration"), tr("Enter your email:"),
-                                                       QLineEdit::Normal, "", &inputAccepted);
-            if (inputAccepted && !emailInput.isEmpty()) {
-                git->setEmailGit(emailInput);
-                email = emailInput;
-            } else {
-                break;
-            }
+        if (const QTreeWidgetItem *current = changesTree->currentItem()) {
+            keepCurrent = current->data(0, PathRole).toString();
         }
+    }
+    shownKey = key;
 
-        // Final verification of required Git configuration
-        if (user.isEmpty() || email.isEmpty()) {
-            QMessageBox::critical(this, tr("Configuration Required"),
-                                  tr("Git name and email are required to use this program.\n"
-                                     "Please configure them in your Git settings."));
-            return false;
+    const QString label = htmlEscape(Git::displayLabel(*target));
+    if (nowSelected()) {
+        shownChanges = unsaved;
+        changesTitle->setText(
+            QStringLiteral("<b>%1</b><br><small>%2</small>")
+                .arg(tr("Changes since the last checkpoint “%1”").arg(label),
+                     tr("Check files to save or restore just those. Restoring brings back the version "
+                        "from “%1”.")
+                         .arg(label)));
+    } else {
+        setBusy(true, false);
+        shownChanges = git.changesSince(target->id);
+        setBusy(false, false);
+        changesTitle->setText(
+            QStringLiteral("<b>%1</b><br><small>%2</small>")
+                .arg(tr("Differences between “%1” and now").arg(label),
+                     tr("Saved %1. Restoring brings back the files as they were then.")
+                         .arg(tr("%1 at %2")
+                                  .arg(locale().toString(target->when.date(), QLocale::LongFormat),
+                                       locale().toString(target->when.time(), QLocale::ShortFormat)))));
+    }
+
+    QSignalBlocker blocker(changesTree);
+    changesTree->setSortingEnabled(false);
+    changesTree->clear();
+    const QFont bold = [this] {
+        QFont font = changesTree->font();
+        font.setBold(true);
+        return font;
+    }();
+    for (int i = 0; i < shownChanges.size(); ++i) {
+        const FileChange &change = shownChanges.at(i);
+        const QFileInfo info(change.path);
+        auto *row = new QTreeWidgetItem(changesTree);
+        row->setText(0, info.fileName());
+        row->setIcon(0, iconForFile(change.path));
+        row->setCheckState(0, keepChecked.contains(change.path) ? Qt::Checked : Qt::Unchecked);
+        row->setToolTip(0, change.path);
+        QString what;
+        switch (change.kind) {
+        case FileChange::Kind::Modified:
+            what = nowSelected() ? tr("Changed") : tr("Changed since then");
+            break;
+        case FileChange::Kind::Added:
+            what = nowSelected() ? tr("New") : tr("New since then");
+            break;
+        case FileChange::Kind::Deleted:
+            what = nowSelected() ? tr("Deleted") : tr("Deleted since then");
+            break;
         }
+        row->setText(1, what);
+        row->setForeground(1, kindColor(change.kind));
+        row->setFont(1, bold);
+        const QString dir = info.path() == QLatin1String(".") ? QString() : info.path();
+        row->setText(2, dir);
+        row->setData(0, PathRole, change.path);
+        row->setData(0, IndexRole, i);
+        if (change.path == keepCurrent) {
+            changesTree->setCurrentItem(row);
+        }
+    }
+    changesTree->setSortingEnabled(true);
+    if (shownChanges.isEmpty()) {
+        auto *row = new QTreeWidgetItem(changesTree);
+        row->setText(0, nowSelected() ? tr("Nothing changed since the last checkpoint.")
+                                      : tr("Your files are the same as in this checkpoint."));
+        row->setFlags(Qt::NoItemFlags);
+        row->setFirstColumnSpanned(true);
+    }
+    updateActions();
+}
+
+std::optional<FileChange> MainWindow::currentChange() const
+{
+    const QTreeWidgetItem *item = changesTree->currentItem();
+    if (!item || !item->data(0, IndexRole).isValid()) {
+        return std::nullopt;
+    }
+    const int index = item->data(0, IndexRole).toInt();
+    if (index < 0 || index >= shownChanges.size()) {
+        return std::nullopt;
+    }
+    return shownChanges.at(index);
+}
+
+QList<FileChange> MainWindow::checkedChanges() const
+{
+    QList<FileChange> list;
+    for (int i = 0; i < changesTree->topLevelItemCount(); ++i) {
+        const QTreeWidgetItem *item = changesTree->topLevelItem(i);
+        if (item->checkState(0) == Qt::Checked && item->data(0, IndexRole).isValid()) {
+            list << shownChanges.at(item->data(0, IndexRole).toInt());
+        }
+    }
+    return list;
+}
+
+QStringList MainWindow::checkedFiles() const
+{
+    QStringList files;
+    for (const FileChange &change : checkedChanges()) {
+        files << change.path;
+    }
+    return files;
+}
+
+void MainWindow::updateActions()
+{
+    const auto change = currentChange();
+    const int checked = int(checkedChanges().size());
+    pushCompare->setEnabled(change && change->kind == FileChange::Kind::Modified && git.folderExists());
+    pushOpenOld->setEnabled(change && change->kind != FileChange::Kind::Added);
+    pushRestoreFiles->setEnabled(checked > 0 && git.folderExists());
+    pushRestoreFiles->setText(checked > 0 ? tr("Restore %n checked file(s)", nullptr, checked)
+                                          : tr("Restore checked files"));
+    pushRestoreFiles->setToolTip(checked > 0 ? QString() : tr("Tick the box next to the files you want back"));
+    pushRestoreFolder->setEnabled(!shownChanges.isEmpty());
+}
+
+void MainWindow::updateSchedule()
+{
+    const bool usable = git.folderExists();
+    comboSchedule->setEnabled(usable);
+    labelSchedule->setEnabled(usable);
+    if (!usable) {
+        return;
+    }
+    const auto frequency = Schedule::current(git.folder(), systemFolder());
+    comboSchedule->setCurrentIndex(comboSchedule->findData(int(frequency)));
+}
+
+void MainWindow::populateFolderMenu()
+{
+    QMenu *menu = pushChangeFolder->menu();
+    menu->clear();
+    menu->addAction(QIcon::fromTheme(QStringLiteral("document-open-folder"), folderThemeIcon()), tr("Choose a folder…"),
+                    this, &MainWindow::chooseFolder);
+
+    QStringList folders = settings.value(QStringLiteral("recentFolders")).toStringList();
+    for (const QString &folder : Git::protectedFolders()) {
+        if (!folders.contains(folder)) {
+            folders << folder;
+        }
+    }
+    folders.removeAll(git.folder());
+    if (folders.isEmpty()) {
+        return;
+    }
+    menu->addSection(tr("Recent folders"));
+    for (const QString &folder : std::as_const(folders)) {
+        QString text = folderLabel(folder);
+        if (!QFileInfo(folder).isDir()) {
+            text += ' ' + tr("(missing)");
+        }
+        menu->addAction(folderThemeIcon(), QString(text).replace('&', QStringLiteral("&&")), this,
+                        [this, folder] { openFolder(folder); });
+    }
+}
+
+void MainWindow::populateRecentList()
+{
+    listRecent->clear();
+    QStringList folders = settings.value(QStringLiteral("recentFolders")).toStringList();
+    for (const QString &folder : Git::protectedFolders()) {
+        if (!folders.contains(folder)) {
+            folders << folder;
+        }
+    }
+    for (const auto location : {QStandardPaths::DocumentsLocation, QStandardPaths::DesktopLocation}) {
+        const QString path = QStandardPaths::writableLocation(location);
+        if (!path.isEmpty() && QFileInfo(path).isDir() && path != QDir::homePath() && !folders.contains(path)) {
+            folders << path;
+        }
+    }
+    for (const QString &folder : std::as_const(folders)) {
+        auto *item = new QListWidgetItem(folderThemeIcon(), folderLabel(folder), listRecent);
+        item->setData(Qt::UserRole, folder);
+    }
+    labelRecent->setVisible(listRecent->count() > 0);
+    listRecent->setVisible(listRecent->count() > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+bool MainWindow::validFolderChoice(const QString &path)
+{
+    const QString clean = QDir::cleanPath(path);
+    static const QStringList systemAreas {QStringLiteral("/proc"), QStringLiteral("/sys"), QStringLiteral("/dev"),
+                                          QStringLiteral("/run"), QStringLiteral("/tmp")};
+    bool special = clean == QLatin1String("/");
+    for (const QString &area : systemAreas) {
+        special = special || clean == area || clean.startsWith(area + '/');
+    }
+    if (special) {
+        QMessageBox::information(this, tr("Choose another folder"),
+                                 tr("Checkpoints can't be made of this folder.\n\nTo be able to go back to an earlier "
+                                    "state of the whole system, use a system snapshot tool such as Timeshift."));
+        return false;
     }
     return true;
 }
 
-void MainWindow::centerWindow()
+void MainWindow::chooseFolder()
 {
-    const QRect screenGeometry = QApplication::primaryScreen()->geometry();
-    const int x = (screenGeometry.width() - this->width()) / 2;
-    const int y = (screenGeometry.height() - this->height()) / 2;
-    this->move(x, y);
+    const QString start = git.folder().isEmpty() ? QDir::homePath() : git.folder();
+    const QString selected = QFileDialog::getExistingDirectory(this, tr("Choose a folder to protect"), start,
+                                                               QFileDialog::ShowDirsOnly);
+    if (!selected.isEmpty() && validFolderChoice(selected)) {
+        openFolder(selected);
+    }
 }
 
-void MainWindow::setup()
+void MainWindow::addRecentFolder(const QString &path)
 {
-    // Set monospace font for changes list
-    QFont font(QStringLiteral("monospace"));
-    font.setStyleHint(QFont::Monospace);
-    ui->listChanges->setFont(font);
-
-    // Initialize UI elements
-    ui->editCurrentDir->setText(currentDir.path());
-    onDirChanged();
-    ui->editCurrentDir->setFocus();
-    ui->pushCancel->setEnabled(true);
-
-    // Set icons for navigation buttons
-    ui->pushUp->setIcon(QIcon::fromTheme("go-up-symbolic", QIcon(":/icons/images/go-up-symbolic.svg")));
-    ui->pushBack->setIcon(QIcon::fromTheme("go-previous-symbolic", QIcon(":/icons/images/go-previous-symbolic.svg")));
-    ui->pushForward->setIcon(QIcon::fromTheme("go-next-symbolic", QIcon(":/icons/images/go-next-symbolic.svg")));
-    ui->pushRefresh->setIcon(
-        QIcon::fromTheme("view-refresh-symbolic", QIcon(":/icons/images/view-refresh-symbolic.svg")));
-
-    // Initialize button states
-    ui->pushBack->setDisabled(true);
-    ui->pushForward->setDisabled(true);
-    ui->pushRestore->setText(tr("Restore to selected checkpoint"));
-    ui->pushSnapshot->setText(tr("Create checkpoint for entire directory"));
+    QStringList recent = settings.value(QStringLiteral("recentFolders")).toStringList();
+    recent.removeAll(path);
+    recent.prepend(path);
+    while (recent.size() > maxRecentFolders) {
+        recent.removeLast();
+    }
+    settings.setValue(QStringLiteral("recentFolders"), recent);
 }
 
-void MainWindow::editCurrent_done()
+bool MainWindow::systemFolder() const
 {
-    const QString new_dir = ui->editCurrentDir->text();
-    if (QFileInfo::exists(new_dir) && new_dir != currentDir.path()) {
-        currentDir.setPath(new_dir);
-        emit dirChanged();
+    return Cmd::isRoot() || git.needsElevation();
+}
+
+void MainWindow::setBusy(bool on, bool blockWindow)
+{
+    busy = on;
+    if (blockWindow) {
+        centralWidget()->setEnabled(!on);
+    }
+    if (on) {
+        QApplication::setOverrideCursor(Qt::BusyCursor);
     } else {
-        ui->editCurrentDir->setText(currentDir.path());
+        QApplication::restoreOverrideCursor();
     }
 }
 
-void MainWindow::createSnapshot()
+void MainWindow::showFailure(const QString &what)
 {
-    bool isOk {};
-    const QString message = QInputDialog::getText(this, tr("New checkpoint"), tr("Enter a checkpoint label:"),
-                                                  QLineEdit::Normal, QString(), &isOk);
-
-    if (isOk && !message.isEmpty()) {
-        if (ui->pushSnapshot->text() == tr("Create checkpoint for entire directory")) {
-            git->commit(listSelectedFiles(), message);
-        }
-        listCheckpoints();
+    if (git.lastAuthCancelled()) {
+        notification->showMessage(NotificationBar::Type::Warning,
+                                  what + ' ' + tr("The administrator password is needed for this folder."));
+        return;
     }
+    QMessageBox box(QMessageBox::Warning, tr("Something went wrong"), what, QMessageBox::Ok, this);
+    box.setInformativeText(tr("Nothing was lost. Click “Show Details” for the technical explanation."));
+    box.setDetailedText(git.lastError());
+    box.exec();
 }
 
-void MainWindow::onDirChanged()
+bool MainWindow::confirmLargeFolder()
 {
-    // Reset UI state
-    ui->listChanges->clear();
-    ui->pushRestore->setDisabled(true);
-    ui->pushRestore->setText(tr("Restore to selected checkpoint"));
-    ui->pushSnapshot->setText(tr("Create checkpoint for entire directory"));
-
-    // Update current directory
-    QDir::setCurrent(currentDir.path());
-    ui->editCurrentDir->setText(currentDir.path());
-
-    // Update navigation buttons
-    ui->pushUp->setDisabled(currentDir.path() == "/");
-    ui->pushBack->setDisabled(history.isEmpty());
-    ui->pushForward->setDisabled(backHistory.isEmpty());
-
-    history.push(currentDir.path());
-    listCheckpoints();
-}
-
-void MainWindow::setConnections()
-{
-    // Directory and file operations
-    connect(this, &MainWindow::dirChanged, this, &MainWindow::onDirChanged);
-    connect(ui->editCurrentDir, &QLineEdit::editingFinished, this, &MainWindow::editCurrent_done);
-    connect(ui->listChanges, &QListWidget::customContextMenuRequested, this, &MainWindow::contextMenuChanges);
-    connect(ui->listCheckpoints, &QListWidget::itemSelectionChanged, this, &MainWindow::checkpointSelection_changed);
-
-    // Button clicks
-    connect(ui->pushAbout, &QPushButton::clicked, this, &MainWindow::pushAbout_clicked);
-    connect(ui->pushBack, &QPushButton::clicked, this, &MainWindow::pushBack_clicked);
-    connect(ui->pushCD, &QPushButton::clicked, this, &MainWindow::pushCD_clicked);
-    connect(ui->pushCancel, &QPushButton::pressed, this, &MainWindow::close);
-    // connect(ui->pushDelete, &QPushButton::pressed, this, &MainWindow::pushDelete_clicked);
-    connect(ui->pushDiff, &QPushButton::pressed, this, &MainWindow::pushDiff_clicked);
-    connect(ui->pushForward, &QPushButton::clicked, this, &MainWindow::pushForward_clicked);
-    connect(ui->pushHelp, &QPushButton::clicked, this, &MainWindow::pushHelp_clicked);
-    connect(ui->pushRefresh, &QPushButton::clicked, this, &MainWindow::pushRefresh_clicked);
-    connect(ui->pushRestore, &QPushButton::clicked, this, &MainWindow::restoreSnapshot);
-    connect(ui->pushSchedule, &QPushButton::clicked, this, &MainWindow::pushSchedule_clicked);
-    connect(ui->pushSnapshot, &QPushButton::clicked, this, &MainWindow::createSnapshot);
-    connect(ui->pushUp, &QPushButton::clicked, this, &MainWindow::pushUp_clicked);
-
-    // Context menu policy
-    ui->listChanges->setContextMenuPolicy(Qt::CustomContextMenu);
-}
-
-void MainWindow::showDiff()
-{
-    QStringList files;
-    for (int i = 0; i < ui->listChanges->count(); i++) {
-        auto *item = qobject_cast<QCheckBox *>(ui->listChanges->itemWidget(ui->listChanges->item(i)));
-        if (item && item->isChecked()) {
-            files.append(item->text().section('\t', 1));
-        }
+    QApplication::setOverrideCursor(Qt::BusyCursor);
+    const FolderStats stats = scanFolder(git.folder());
+    QApplication::restoreOverrideCursor();
+    if (!stats.incomplete && stats.files < largeFolderFiles && stats.bytes < largeFolderBytes) {
+        return true;
     }
+    const QString amount = stats.incomplete ? tr("more than %1 files").arg(locale().toString(stats.files))
+                                            : tr("%1 files").arg(locale().toString(stats.files));
+    return QMessageBox::question(
+               this, tr("Large folder"),
+               tr("This folder is large (%1, %2).\n\nThe first checkpoint can take a long time and needs about as "
+                  "much free disk space as the folder itself. Continue?")
+                   .arg(amount, formatSize(stats.bytes)))
+           == QMessageBox::Yes;
+}
+
+void MainWindow::createFirstCheckpoint()
+{
+    if (!confirmLargeFolder()) {
+        return;
+    }
+    setBusy(true);
+    const auto result = git.createCheckpoint(tr("First checkpoint"));
+    setBusy(false);
+    if (result == Git::Result::Failed) {
+        showFailure(tr("The checkpoint could not be created."));
+        return;
+    }
+    refresh();
+    notification->showMessage(NotificationBar::Type::Success,
+                              tr("<b>“%1” is now protected.</b> Create a checkpoint whenever you want to keep the "
+                                 "current state, or turn on automatic checkpoints at the bottom of the window.")
+                                  .arg(htmlEscape(folderName->text())));
+}
+
+void MainWindow::createCheckpoint()
+{
+    const QList<FileChange> checked = nowSelected() ? checkedChanges() : QList<FileChange>();
 
     QDialog dialog(this);
-    dialog.setWindowTitle(files.isEmpty() ? tr("Current .. ") + ui->listCheckpoints->currentItem()->text()
-                                          : files.join(" "));
-
+    dialog.setWindowTitle(tr("Create checkpoint"));
+    dialog.setMinimumWidth(460);
     auto *layout = new QVBoxLayout(&dialog);
-    auto *textEdit = new QPlainTextEdit(&dialog);
-    textEdit->setReadOnly(true);
-    layout->addWidget(textEdit);
-    dialog.resize(800, 600);
-    dialog.setLayout(layout);
-
-    const QString commit = ui->listCheckpoints->currentItem()->data(Qt::UserRole).toString();
-    QProcess proc;
-    QStringList args = {"diff", "--color=never", commit};
-    args.append(files);
-    proc.start("git", args);
-    if (!proc.waitForFinished()) {
-        textEdit->setPlainText(tr("Error running git diff command"));
+    auto *prompt = new QLabel(tr("Give the checkpoint a name, so you can recognise it later:"), &dialog);
+    prompt->setWordWrap(true);
+    auto *edit = new QLineEdit(&dialog);
+    edit->setPlaceholderText(tr("For example: Before reorganising my photos"));
+    edit->setClearButtonEnabled(true);
+    auto *onlyChecked = new QCheckBox(tr("Only save the %n checked file(s)", nullptr, int(checked.size())), &dialog);
+    onlyChecked->setVisible(!checked.isEmpty());
+    auto *summary = new QLabel(QStringLiteral("<small>%1</small>").arg(describeChanges(unsaved)), &dialog);
+    summary->setWordWrap(true);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dialog);
+    buttons->addButton(tr("Create checkpoint"), QDialogButtonBox::AcceptRole);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(onlyChecked, &QCheckBox::toggled, summary, [&](bool on) {
+        summary->setText(QStringLiteral("<small>%1</small>").arg(describeChanges(on ? checked : unsaved)));
+    });
+    layout->addWidget(prompt);
+    layout->addWidget(edit);
+    layout->addWidget(onlyChecked);
+    layout->addWidget(summary);
+    layout->addWidget(buttons);
+    if (dialog.exec() != QDialog::Accepted) {
         return;
     }
-    const QByteArray output = proc.readAllStandardOutput();
-    const QByteArray error = proc.readAllStandardError();
-    if (proc.exitCode() != 0) {
-        textEdit->setPlainText(tr("Git diff failed:\n%1").arg(QString::fromUtf8(error)));
+
+    QStringList files;
+    if (onlyChecked->isChecked()) {
+        for (const FileChange &change : checked) {
+            files << change.path;
+        }
+    }
+    setBusy(true);
+    const auto result = git.createCheckpoint(edit->text(), Checkpoint::Kind::Manual, files);
+    setBusy(false);
+    if (result == Git::Result::Failed) {
+        showFailure(tr("The checkpoint could not be created."));
         return;
     }
-    textEdit->setPlainText(QString::fromUtf8(output));
+    const QString warning = git.lastError();
+    shownKey.clear();
+    timeline->setCurrentRow(0);
+    refresh();
+    if (result == Git::Result::NothingToSave) {
+        notification->showMessage(NotificationBar::Type::Info, tr("Nothing changed, so no checkpoint was needed."));
+    } else if (!warning.isEmpty()) {
+        notification->showMessage(NotificationBar::Type::Warning,
+                                  tr("The checkpoint was created, but some files could not be read and were left "
+                                     "out:<br><small>%1</small>")
+                                      .arg(htmlEscape(warning.section('\n', 0, 2))));
+    } else {
+        notification->showMessage(NotificationBar::Type::Success,
+                                  tr("Checkpoint “%1” created.").arg(htmlEscape(Git::displayLabel(checkpointList.first()))));
+    }
+}
 
-    QFont font(QStringLiteral("monospace"));
-    font.setStyleHint(QFont::Monospace);
-    dialog.setFont(font);
+QString MainWindow::formatSize(qint64 bytes) const
+{
+    return locale().formattedDataSize(bytes, 1, QLocale::DataSizeTraditionalFormat);
+}
 
-    // Define text formats for diff highlighting
-    QTextCharFormat addedFormat;
-    addedFormat.setForeground(Qt::darkGreen);
-    addedFormat.setFontWeight(QFont::Bold);
+QString MainWindow::describeChanges(const QList<FileChange> &changes) const
+{
+    int modified = 0;
+    int added = 0;
+    int deleted = 0;
+    for (const FileChange &change : changes) {
+        switch (change.kind) {
+        case FileChange::Kind::Modified:
+            ++modified;
+            break;
+        case FileChange::Kind::Added:
+            ++added;
+            break;
+        case FileChange::Kind::Deleted:
+            ++deleted;
+            break;
+        }
+    }
+    QStringList parts;
+    if (modified) {
+        parts << tr("%n changed file(s)", nullptr, modified);
+    }
+    if (added) {
+        parts << tr("%n new file(s)", nullptr, added);
+    }
+    if (deleted) {
+        parts << tr("%n deleted file(s)", nullptr, deleted);
+    }
+    return parts.isEmpty() ? tr("No changes.") : tr("This saves: %1.").arg(parts.join(QStringLiteral(", ")));
+}
 
-    QTextCharFormat locationFormat;
-    locationFormat.setForeground(QColor(35, 140, 216));
-    locationFormat.setFontWeight(QFont::Bold);
+void MainWindow::restoreWholeFolder()
+{
+    const auto targetPtr = targetCheckpoint();
+    if (!targetPtr) {
+        return;
+    }
+    const Checkpoint target = *targetPtr;
+    int modified = 0;
+    int added = 0;
+    int deleted = 0;
+    for (const FileChange &change : std::as_const(shownChanges)) {
+        modified += change.kind == FileChange::Kind::Modified;
+        added += change.kind == FileChange::Kind::Added;
+        deleted += change.kind == FileChange::Kind::Deleted;
+    }
+    QStringList effects;
+    if (modified) {
+        effects << tr("%n file(s) will go back to the earlier version", nullptr, modified);
+    }
+    if (deleted) {
+        effects << tr("%n deleted file(s) will come back", nullptr, deleted);
+    }
+    if (added) {
+        effects << tr("%n file(s) that did not exist then will be removed", nullptr, added);
+    }
+    QMessageBox box(QMessageBox::Question, tr("Restore whole folder"),
+                    QStringLiteral("<b>%1</b>")
+                        .arg(tr("Put all files in “%1” back the way they were at “%2”?")
+                                 .arg(htmlEscape(folderName->text()), htmlEscape(Git::displayLabel(target)))),
+                    QMessageBox::Cancel, this);
+    box.setInformativeText(QStringLiteral("<ul><li>%1</li></ul>").arg(effects.join(QStringLiteral("</li><li>")))
+                           + tr("Nothing is lost: your files as they are now are saved in a checkpoint first, "
+                                "so you can undo this."));
+    QPushButton *restore = box.addButton(tr("Restore"), QMessageBox::AcceptRole);
+    box.setDefaultButton(restore);
+    box.exec();
+    if (box.clickedButton() != restore) {
+        return;
+    }
 
-    QTextCharFormat removedFormat;
-    removedFormat.setForeground(QColor(187, 15, 30));
-    removedFormat.setFontWeight(QFont::Bold);
+    QString safetyId;
+    setBusy(true);
+    const bool ok = git.restoreFolder(target, &safetyId);
+    setBusy(false);
+    shownKey.clear();
+    timeline->setCurrentRow(0);
+    refresh();
+    if (!ok) {
+        showFailure(tr("The folder could not be restored."));
+        return;
+    }
+    notification->showMessage(NotificationBar::Type::Success,
+                              tr("<b>Restored “%1”.</b> The files you had before were saved as a checkpoint.")
+                                  .arg(htmlEscape(Git::displayLabel(target))),
+                              tr("Undo"), [this, safetyId] {
+                                  for (const Checkpoint &checkpoint : std::as_const(checkpointList)) {
+                                      if (checkpoint.id == safetyId) {
+                                          setBusy(true);
+                                          const bool undone = git.restoreFolder(checkpoint);
+                                          setBusy(false);
+                                          refresh();
+                                          if (!undone) {
+                                              showFailure(tr("The restore could not be undone."));
+                                          } else {
+                                              notification->showMessage(NotificationBar::Type::Success,
+                                                                        tr("The restore was undone."));
+                                          }
+                                          return;
+                                      }
+                                  }
+                              });
+}
 
-    // Apply syntax highlighting
-    QTextCursor cursor(textEdit->document());
-    cursor.setPosition(0);
-    while (!cursor.atEnd()) {
-        const QString lineText = cursor.block().text();
-        if (lineText.startsWith("@@")) {
-            while (!cursor.atBlockEnd()) {
-                cursor.movePosition(QTextCursor::NextWord, QTextCursor::KeepAnchor);
-                const QString selectedWord = cursor.selectedText();
-                if (selectedWord.contains(QRegularExpression("@@.*@@"))) {
-                    break;
+void MainWindow::restoreCheckedFiles()
+{
+    const auto targetPtr = targetCheckpoint();
+    const QList<FileChange> checked = checkedChanges();
+    if (!targetPtr || checked.isEmpty()) {
+        return;
+    }
+    const Checkpoint target = *targetPtr;
+    int removed = 0;
+    for (const FileChange &change : checked) {
+        removed += change.kind == FileChange::Kind::Added;
+    }
+    QString question = checked.size() == 1
+                           ? tr("Bring back “%1” as it was at “%2”?")
+                                 .arg(htmlEscape(QFileInfo(checked.first().path).fileName()),
+                                      htmlEscape(Git::displayLabel(target)))
+                           : tr("Bring back %n file(s) as they were at “%1”?", nullptr, int(checked.size()))
+                                 .arg(htmlEscape(Git::displayLabel(target)));
+    QString info;
+    if (removed) {
+        info = tr("%n of these file(s) did not exist then and will be removed.", nullptr, removed) + ' ';
+    }
+    info += tr("Nothing is lost: the current versions are saved in a checkpoint first, so you can undo this.");
+
+    QMessageBox box(QMessageBox::Question, tr("Restore files"), QStringLiteral("<b>%1</b>").arg(question),
+                    QMessageBox::Cancel, this);
+    box.setInformativeText(info);
+    QPushButton *restore = box.addButton(tr("Restore"), QMessageBox::AcceptRole);
+    box.setDefaultButton(restore);
+    box.exec();
+    if (box.clickedButton() != restore) {
+        return;
+    }
+
+    QStringList files;
+    for (const FileChange &change : checked) {
+        files << change.path;
+    }
+    QString safetyId;
+    setBusy(true);
+    const bool ok = git.restoreFiles(target, files, &safetyId);
+    setBusy(false);
+    shownKey.clear();
+    refresh();
+    if (!ok) {
+        showFailure(tr("The files could not be restored."));
+        return;
+    }
+    notification->showMessage(
+        NotificationBar::Type::Success,
+        tr("<b>Restored %n file(s)</b> from “%1”.", nullptr, int(files.size())).arg(htmlEscape(Git::displayLabel(target))),
+        tr("Undo"), [this, safetyId, files] {
+            for (const Checkpoint &checkpoint : std::as_const(checkpointList)) {
+                if (checkpoint.id == safetyId) {
+                    setBusy(true);
+                    const bool undone = git.restoreFiles(checkpoint, files);
+                    setBusy(false);
+                    refresh();
+                    if (!undone) {
+                        showFailure(tr("The restore could not be undone."));
+                    } else {
+                        notification->showMessage(NotificationBar::Type::Success, tr("The restore was undone."));
+                    }
+                    return;
                 }
             }
-            cursor.mergeCharFormat(locationFormat);
-        } else if (lineText.startsWith('+')) {
-            cursor.movePosition(QTextCursor::EndOfLine, QTextCursor::KeepAnchor);
-            cursor.mergeCharFormat(addedFormat);
-        } else if (lineText.startsWith('-')) {
-            cursor.movePosition(QTextCursor::EndOfLine, QTextCursor::KeepAnchor);
-            cursor.mergeCharFormat(removedFormat);
-        }
-        cursor.movePosition(QTextCursor::NextBlock, QTextCursor::MoveAnchor);
-    }
-
-    cursor.setPosition(0);
-    dialog.exec();
-    dialog.adjustSize();
-}
-
-void MainWindow::checkpointSelection_changed()
-{
-    ui->pushRestore->setText(tr("Restore to selected checkpoint"));
-    ui->pushSnapshot->setText(tr("Create checkpoint for entire directory"));
-
-    const auto selectedItems = ui->listCheckpoints->selectedItems();
-    if (!selectedItems.isEmpty() && selectedItems.at(0)->text() != tr("No checkpoints")) {
-        ui->listChanges->clear();
-        const auto list = git->getStatus(selectedItems.at(0)->data(Qt::UserRole).toString());
-        if (!list.isEmpty()) {
-            displayChanges(list);
-        }
-    }
-
-    const bool noChanges = ui->listChanges->count() == 0
-                           || ui->listChanges->item(0)->text() == tr("*** No changes from latest checkpoint ***");
-
-    ui->pushRestore->setDisabled(noChanges);
-    ui->pushDiff->setDisabled(noChanges);
-}
-
-bool MainWindow::anyFileSelected()
-{
-    for (int row = 0; row < ui->listChanges->count(); ++row) {
-        auto *check = qobject_cast<QCheckBox *>(ui->listChanges->itemWidget(ui->listChanges->item(row)));
-        if (check != nullptr && check->checkState() == Qt::Checked) {
-            return true;
-        }
-    }
-    return false;
-}
-
-QVector<QPair<QString, QString>> MainWindow::splitLog(const QStringList &log)
-{
-    QVector<QPair<QString, QString>> result;
-    result.reserve(log.size());
-
-    for (const QString &item : log) {
-        const QStringList parts = item.split('|');
-        if (parts.size() >= 2) {
-            result.append(qMakePair(parts.at(0), parts.at(1)));
-        }
-    }
-    return result;
-}
-
-void MainWindow::displayChanges(const QStringList &list)
-{
-    ui->listChanges->clear();
-    for (const auto &file : list) {
-        if (file.isEmpty()) {
-            continue;
-        }
-        auto *item = new QListWidgetItem(ui->listChanges);
-        auto *check = new QCheckBox(file);
-        ui->listChanges->setItemWidget(item, check);
-
-        connect(check, &QCheckBox::clicked, [this, check] {
-            const bool isChecked = check->checkState() == Qt::Checked;
-            const bool hasSelected = isChecked || anyFileSelected();
-
-            ui->pushSnapshot->setText(hasSelected ? tr("Create checkpoint for selected files")
-                                                  : tr("Create checkpoint for entire directory"));
-            ui->pushRestore->setText(hasSelected ? tr("Restore selected files") : tr("Restore to selected checkpoint"));
         });
-    }
-
-    if (ui->listChanges->count() == 0) {
-        ui->listChanges->addItem(tr("*** No changes from latest checkpoint ***"));
-        ui->pushDiff->setDisabled(true);
-    }
 }
 
-QStringList MainWindow::listSelectedFiles()
+QString MainWindow::extractCheckpointVersion(const FileChange &change)
 {
-    QStringList selected;
-    selected.reserve(ui->listChanges->count());
-
-    for (int row = 0; row < ui->listChanges->count(); ++row) {
-        auto *check = qobject_cast<QCheckBox *>(ui->listChanges->itemWidget(ui->listChanges->item(row)));
-        if (check != nullptr && check->checkState() == Qt::Checked) {
-            selected << check->text().section("\t", 1);
-        }
+    const auto target = targetCheckpoint();
+    if (!target || !tempDir.isValid()) {
+        return {};
     }
-    return selected;
+    bool ok = false;
+    const QByteArray content = git.fileContent(target->id, change.path, &ok);
+    if (!ok) {
+        showFailure(tr("The checkpoint version of this file could not be read."));
+        return {};
+    }
+    const QString dir = tempDir.path() + '/' + target->id.left(10);
+    QDir().mkpath(dir);
+    const QString path = dir + '/' + QFileInfo(change.path).fileName();
+    QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner);
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return {};
+    }
+    file.write(content);
+    file.close();
+    // Read-only, so nobody edits the temporary copy thinking it is the real file
+    QFile::setPermissions(path, QFile::ReadOwner | QFile::ReadGroup);
+    return path;
 }
 
-void MainWindow::listCheckpoints()
+void MainWindow::openCheckpointVersion()
 {
-    ui->listCheckpoints->clear();
-    ui->listChanges->clear();
-
-    const QStringList list = git->listCommits();
-    const QVector<QPair<QString, QString>> pairList = splitLog(list);
-
-    if (!list.isEmpty()) {
-        for (const QPair<QString, QString> &pair : pairList) {
-            auto *item = new QListWidgetItem(pair.second);
-            item->setData(Qt::UserRole, pair.first);
-            ui->listCheckpoints->addItem(item);
-        }
-    } else {
-        ui->listCheckpoints->insertItem(0, tr("No checkpoints"));
-        ui->pushRestore->setDisabled(true);
-        ui->pushRestore->setText(tr("Restore to selected checkpoint"));
-        ui->pushSnapshot->setText(tr("Create checkpoint for entire directory"));
-    }
-
-    ui->listCheckpoints->setCurrentRow(0);
-
-    const bool hasModifiedFiles = git->hasModifiedFiles();
-    ui->pushSnapshot->setDisabled(!hasModifiedFiles);
-    ui->pushSnapshot->setToolTip(
-        hasModifiedFiles ? QString()
-                         : tr("No changes since last checkpoint, there's no need to create another checkpoint"));
-
-    checkpointSelection_changed();
-}
-
-void MainWindow::contextMenuChanges(QPoint pos)
-{
-    QListWidgetItem *selectedItem = ui->listChanges->itemAt(pos);
-    if (selectedItem == nullptr) {
+    const auto change = currentChange();
+    if (!change || change->kind == FileChange::Kind::Added) {
         return;
     }
-
-    QMenu contextMenu(this);
-    QAction *actionDiff = contextMenu.addAction(tr("Show diff from selected checkpoint to current version"));
-    connect(actionDiff, &QAction::triggered, this, &MainWindow::showDiff);
-    contextMenu.exec(ui->listChanges->mapToGlobal(pos));
+    const QString path = extractCheckpointVersion(*change);
+    if (!path.isEmpty()) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    }
 }
 
-void MainWindow::pushAbout_clicked()
+void MainWindow::saveCheckpointVersion()
 {
-    this->hide();
+    const auto change = currentChange();
+    const auto target = targetCheckpoint();
+    if (!change || !target || change->kind == FileChange::Kind::Added) {
+        return;
+    }
+    const QFileInfo info(change->path);
+    const QString suggested
+        = git.folder() + '/' + (info.path() == QLatin1String(".") ? QString() : info.path() + '/') + info.completeBaseName()
+          + QStringLiteral(" (%1)").arg(locale().toString(target->when.date(), QLocale::ShortFormat).replace('/', '-'))
+          + (info.suffix().isEmpty() ? QString() : '.' + info.suffix());
+    const QString destination = QFileDialog::getSaveFileName(this, tr("Save checkpoint version as"), suggested);
+    if (destination.isEmpty()) {
+        return;
+    }
+    bool ok = false;
+    const QByteArray content = git.fileContent(target->id, change->path, &ok);
+    QFile file(destination);
+    if (!ok || !file.open(QIODevice::WriteOnly | QIODevice::Truncate) || file.write(content) != content.size()) {
+        showFailure(tr("The file could not be saved."));
+        return;
+    }
+    notification->showMessage(NotificationBar::Type::Success,
+                              tr("Saved a copy as “%1”.").arg(htmlEscape(QFileInfo(destination).fileName())));
+    refresh();
+}
+
+void MainWindow::compareSelected()
+{
+    const auto change = currentChange();
+    const auto target = targetCheckpoint();
+    if (!change || !target || change->kind != FileChange::Kind::Modified) {
+        return;
+    }
+    setBusy(true);
+    const QString diff = git.diff(target->id, {change->path});
+    setBusy(false);
+    const QString name = QFileInfo(change->path).fileName();
+    CompareDialog dialog(tr("Compare %1").arg(name),
+                         tr("<b>%1</b>: the version in “%2” compared with the file as it is now.")
+                             .arg(htmlEscape(name), htmlEscape(Git::displayLabel(*target))),
+                         diff, this);
+    dialog.exec();
+}
+
+void MainWindow::openCurrentFile()
+{
+    const auto change = currentChange();
+    if (change && change->kind != FileChange::Kind::Deleted) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(git.folder() + '/' + change->path));
+    }
+}
+
+void MainWindow::showInFileManager()
+{
+    const auto change = currentChange();
+    QString dir = git.folder();
+    if (change) {
+        const QString parent = QFileInfo(git.folder() + '/' + change->path).path();
+        if (QFileInfo(parent).isDir()) {
+            dir = parent;
+        }
+    }
+    QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+}
+
+void MainWindow::changeActivated(QTreeWidgetItem *item)
+{
+    Q_UNUSED(item)
+    const auto change = currentChange();
+    if (!change) {
+        return;
+    }
+    switch (change->kind) {
+    case FileChange::Kind::Modified:
+        compareSelected();
+        break;
+    case FileChange::Kind::Deleted:
+        openCheckpointVersion();
+        break;
+    case FileChange::Kind::Added:
+        openCurrentFile();
+        break;
+    }
+}
+
+void MainWindow::changesContextMenu(const QPoint &pos)
+{
+    QTreeWidgetItem *item = changesTree->itemAt(pos);
+    if (!item || !item->data(0, IndexRole).isValid()) {
+        return;
+    }
+    changesTree->setCurrentItem(item);
+    const auto change = currentChange();
+    QMenu menu(this);
+    QAction *compare = menu.addAction(tr("Compare with the current file"), this, &MainWindow::compareSelected);
+    compare->setEnabled(change->kind == FileChange::Kind::Modified);
+    QAction *openOld = menu.addAction(tr("Open checkpoint version"), this, &MainWindow::openCheckpointVersion);
+    QAction *saveOld = menu.addAction(tr("Save checkpoint version as…"), this, &MainWindow::saveCheckpointVersion);
+    openOld->setEnabled(change->kind != FileChange::Kind::Added);
+    saveOld->setEnabled(change->kind != FileChange::Kind::Added);
+    menu.addSeparator();
+    QAction *openNow = menu.addAction(tr("Open current file"), this, &MainWindow::openCurrentFile);
+    openNow->setEnabled(change->kind != FileChange::Kind::Deleted && git.folderExists());
+    menu.addAction(tr("Show in file manager"), this, &MainWindow::showInFileManager);
+    menu.addSeparator();
+    const QString path = change->path;
+    menu.addAction(tr("Restore this file"), this, [this, path] {
+        for (int i = 0; i < changesTree->topLevelItemCount(); ++i) {
+            QTreeWidgetItem *row = changesTree->topLevelItem(i);
+            if (row->data(0, IndexRole).isValid()) {
+                row->setCheckState(0, row->data(0, PathRole).toString() == path ? Qt::Checked : Qt::Unchecked);
+            }
+        }
+        restoreCheckedFiles();
+    });
+    menu.exec(changesTree->viewport()->mapToGlobal(pos));
+}
+
+void MainWindow::scheduleChanged(int index)
+{
+    const auto frequency = Schedule::Frequency(comboSchedule->itemData(index).toInt());
+    QString error;
+    if (!Schedule::set(git.folder(), systemFolder(), frequency, &error)) {
+        updateSchedule();
+        QMessageBox box(QMessageBox::Warning, tr("Something went wrong"),
+                        tr("Automatic checkpoints could not be changed."), QMessageBox::Ok, this);
+        box.setDetailedText(error);
+        box.exec();
+        return;
+    }
+    comboSchedule->setCurrentIndex(index); // a refresh may have run while the list was open
+    if (frequency == Schedule::Frequency::Off) {
+        notification->showMessage(NotificationBar::Type::Info, tr("Automatic checkpoints are turned off."));
+    } else {
+        notification->showMessage(
+            NotificationBar::Type::Success,
+            tr("<b>Automatic checkpoints: %1.</b> A checkpoint is only made when something changed. "
+               "The computer must be on at that time.")
+                .arg(comboSchedule->itemText(index).toLower()));
+    }
+}
+
+void MainWindow::deleteAllCheckpoints()
+{
+    if (checkpointList.isEmpty()) {
+        notification->showMessage(NotificationBar::Type::Info, tr("This folder has no checkpoints."));
+        return;
+    }
+    QString info = tr("Your files stay as they are, but you will no longer be able to go back to earlier versions.");
+    if (git.storage() == Git::Storage::InFolder) {
+        info += QStringLiteral("<br><br>")
+                + tr("The checkpoints of this folder are kept in its hidden “.git” folder, which will be deleted. If "
+                     "this folder is a programming project that uses git, its whole history is deleted too.");
+    }
+    QMessageBox box(QMessageBox::Warning, tr("Delete all checkpoints"),
+                    QStringLiteral("<b>%1</b>")
+                        .arg(tr("Delete all %n checkpoint(s) of “%1”?", nullptr, int(checkpointList.size()))
+                                 .arg(htmlEscape(folderName->text()))),
+                    QMessageBox::Cancel, this);
+    box.setInformativeText(info);
+    QPushButton *remove = box.addButton(tr("Delete checkpoints"), QMessageBox::DestructiveRole);
+    box.setDefaultButton(QMessageBox::Cancel);
+    box.exec();
+    if (box.clickedButton() != remove) {
+        return;
+    }
+    Schedule::set(git.folder(), systemFolder(), Schedule::Frequency::Off);
+    setBusy(true);
+    const bool ok = git.deleteAllCheckpoints();
+    setBusy(false);
+    if (!ok) {
+        showFailure(tr("The checkpoints could not be deleted."));
+    }
+    git.setFolder(git.folder());
+    refresh();
+    if (ok) {
+        notification->showMessage(NotificationBar::Type::Info, tr("All checkpoints of this folder were deleted."));
+    }
+}
+
+void MainWindow::showHelp()
+{
+    QString path = QStringLiteral("/usr/share/doc/restore-gui/help.html");
+    const QString local = QCoreApplication::applicationDirPath() + QStringLiteral("/../docs/help.html");
+    if (!QFile::exists(path) && QFile::exists(local)) {
+        path = QFileInfo(local).canonicalFilePath();
+    }
+    displayDoc(path, tr("%1 Help").arg(tr("Restore GUI")));
+}
+
+void MainWindow::showAbout()
+{
     displayAboutMsgBox(
         tr("About %1").arg(tr("Restore GUI")),
         R"(<p align="center"><b><h2>Restore GUI</h2></b></p><p align="center">)" + tr("Version: ")
             + QApplication::applicationVersion() + "</p><p align=\"center\"><h3>"
-            + tr("Program that uses underlying git functionality to provide file checkpoint/restore in a "
-                 "simplified graphical interface.")
+            + tr("Keep checkpoints of a folder and bring back earlier versions of your files.")
             + R"(</h3></p><p align="center"><a href="http://mxlinux.org">http://mxlinux.org</a><br /></p><p align="center">)"
             + tr("Copyright (c) MX Linux") + "<br /><br /></p>",
-        QStringLiteral("/usr/share/doc/restore-gui/license.html"), tr("%1 License").arg(this->windowTitle()));
-    this->show();
+        QStringLiteral("/usr/share/doc/restore-gui/license.html"), tr("%1 License").arg(tr("Restore GUI")));
 }
 
-void MainWindow::pushCD_clicked()
+void MainWindow::changeEvent(QEvent *event)
 {
-    const QString selected
-        = QFileDialog::getExistingDirectory(this, tr("Select Directory"), QString(), QFileDialog::ShowDirsOnly);
-
-    if (!selected.isEmpty() && QFileInfo::exists(selected)) {
-        currentDir.setPath(selected);
-        emit dirChanged();
-    }
-}
-
-void MainWindow::pushDelete_clicked()
-{
-    const QString commitId = ui->listCheckpoints->currentItem()->data(Qt::UserRole).toString();
-    git->stash();
-    git->rebaseToPrevious(commitId);
-    git->popStash();
-    onDirChanged();
-}
-
-void MainWindow::pushDiff_clicked()
-{
-    showDiff();
-}
-
-void MainWindow::pushHelp_clicked()
-{
-    const QString url = QStringLiteral("google.com");
-    displayDoc(url, tr("%1 Help").arg(this->windowTitle()));
-}
-
-void MainWindow::pushRefresh_clicked()
-{
-    onDirChanged();
-}
-
-void MainWindow::pushSchedule_clicked()
-{
-    QDialog dialog(this);
-    dialog.setWindowTitle(tr("Schedule Options"));
-    dialog.setMinimumWidth(400);
-
-    auto *layout = new QVBoxLayout(&dialog);
-    layout->setContentsMargins(10, 10, 10, 10);
-
-    // Add description text
-    auto *descriptionLabel = new QLabel(
-        tr("<p>Checkpoints will be created for all modified files in the directory (including subdirectories) "
-           "with the selected frequency.</p>"
-           "<b>No checkpoint will be created if there are no changes.</b>"),
-        &dialog);
-    descriptionLabel->setWordWrap(true);
-    descriptionLabel->setStyleSheet("QLabel { margin: 5px; color: #444; }");
-    layout->addWidget(descriptionLabel);
-
-    // Schedule options group
-    auto *groupBox = new QGroupBox(tr("Schedule Frequency:"), &dialog);
-    auto *vbox = new QVBoxLayout;
-    vbox->setSpacing(8);
-    vbox->setContentsMargins(5, 10, 5, 10);
-
-    const QVector<QPair<QString, QString>> options = {{tr("None (Remove scheduled checkpoints)"), "none"},
-                                                      {tr("At reboot"), "@reboot"},
-                                                      {tr("Hourly"), "0 * * * *"},
-                                                      {tr("Daily"), "0 0 * * *"},
-                                                      {tr("Weekly"), "0 0 * * 0"}};
-
-    QButtonGroup *buttonGroup = new QButtonGroup(&dialog);
-    QString currentPattern;
-
-    if (git->needElevation()) {
-        currentPattern = Cmd()
-                             .getOut("cat /etc/cron.d/restore-gui | grep 'cd " + currentDir.path()
-                                         + " && git add . && git commit -m "
-                                           "\"Scheduled checkpoint\"' | cut -d' ' -f1-5",
-                                     true, true)
-                             .trimmed();
-    } else {
-        currentPattern = Cmd()
-                             .getOut("crontab -l | grep 'cd " + currentDir.path()
-                                         + " && git add . && git commit -m \"Scheduled checkpoint\"' | cut -d' ' -f1-5",
-                                     true)
-                             .trimmed();
-    }
-    if (currentPattern.startsWith("@reboot")) {
-        currentPattern = "@reboot";
-    }
-
-    if (currentPattern.isEmpty()) {
-        currentPattern = "none";
-    }
-
-    for (const auto &[label, pattern] : options) {
-        auto *radio = new QRadioButton(label, groupBox);
-        radio->setProperty("cronPattern", pattern);
-        vbox->addWidget(radio);
-        buttonGroup->addButton(radio);
-        if (pattern == currentPattern) {
-            radio->setChecked(true);
-        }
-    }
-
-    groupBox->setLayout(vbox);
-    layout->addWidget(groupBox);
-
-    // Add buttons
-    auto *buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    buttonBox->setCenterButtons(true);
-    connect(buttonBox, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttonBox, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    layout->addSpacing(10);
-    layout->addWidget(buttonBox);
-
-    if (dialog.exec() == QDialog::Accepted) {
-        QRadioButton *selectedRadio = qobject_cast<QRadioButton *>(buttonGroup->checkedButton());
-        if (!selectedRadio) {
-            qDebug() << "No radio button selected";
-            return;
-        }
-
-        const QString selectedPattern = selectedRadio->property("cronPattern").toString();
-        if (selectedPattern.isEmpty()) {
-            qDebug() << "Invalid cron pattern";
-            return;
-        }
-
-        const QString currentPath = currentDir.path();
-        if (currentPath.isEmpty()) {
-            qDebug() << "Invalid current path";
-            return;
-        }
-
-        // Remove existing schedule first
-        QString escapedPath = currentPath;
-        escapedPath.replace("/", "\\/");
-
-        bool success = false;
-        const bool needElevation = git->needElevation();
-        Cmd cmd;
-
-        // Remove existing schedule
-        if (needElevation) {
-            success = cmd.runAsRoot(QString("sed -i '/cd %1/d' /etc/cron.d/restore-gui").arg(escapedPath));
-
-            // Clean up empty cron file if it exists
-            if (cmd.runAsRoot("[ -f /etc/cron.d/restore-gui ] && [ ! -s /etc/cron.d/restore-gui ]", nullptr, nullptr,
-                              true)) {
-                cmd.procAsRoot("rm", {"-f", "/etc/cron.d/restore-gui"});
-            }
-        } else {
-            success = cmd.run(QString("crontab -l 2>/dev/null | grep -v 'cd %1 && git add . && git commit "
-                                      "-m \"Scheduled checkpoint\"' | crontab -")
-                                  .arg(currentPath));
-        }
-
-        // Add new schedule if not "none"
-        if (selectedPattern != "none") {
-            const QString cronCommand = QString("%1 cd %2 && git add . && git commit -m \"Scheduled checkpoint\"")
-                                            .arg(selectedPattern, currentPath);
-
-            if (needElevation) {
-                success = cmd.runAsRoot(QString("echo '%1' | tee -a /etc/cron.d/restore-gui").arg(cronCommand));
-            } else {
-                success = cmd.run(QString("(crontab -l 2>/dev/null; echo '%1') | crontab -").arg(cronCommand));
-            }
-        }
-
-        // Determine message based on operation result
-        const bool isRemoval = selectedPattern == "none";
-        const QString action = isRemoval ? tr("removed") : tr("configured successfully");
-        const QString failedAction = isRemoval ? tr("remove") : tr("set up");
-
-        const QString message = success ? tr("Scheduled checkpoints have been %1.").arg(action)
-                                        : tr("Failed to %1 scheduled checkpoints.").arg(failedAction);
-
-        QMessageBox msgBox(this);
-        msgBox.setWindowTitle(success ? tr("Success") : tr("Error"));
-        msgBox.setText(message);
-        msgBox.setIcon(success ? QMessageBox::Information : QMessageBox::Warning);
-        msgBox.exec();
-    }
-}
-
-void MainWindow::pushUp_clicked()
-{
-    currentDir.cdUp();
-    ui->editCurrentDir->setText(currentDir.path());
-    emit dirChanged();
-}
-
-void MainWindow::restoreSnapshot()
-{
-    const auto response = QMessageBox::question(
-        this, tr("Confirmation"),
-        tr("Do you want to revert the current changes? Any changes that were not in a checkpoint will be lost."));
-
-    if (response != QMessageBox::Yes) {
-        return;
-    }
-
-    const QString successTitle = tr("Success");
-    const QString stashMessage
-        = tr("You restored the original version of the files. The files that are not included "
-             "in the checkpoint are 'stashed', preserved with a 'git stash' command, if you need "
-             "to recover those changes see 'git stash --help'");
-
-    // Handle different restore scenarios
-    if (ui->listCheckpoints->currentRow() == 0) {
-        // Restore to clean state
-        git->stash(listSelectedFiles());
-        QMessageBox::information(this, successTitle, stashMessage);
-    } else {
-        const QString commitId = ui->listCheckpoints->currentItem()->data(Qt::UserRole).toString();
-
-        if (ui->pushRestore->text() == tr("Restore to selected checkpoint")) {
-            // Reset entire repo to previous checkpoint
-            const QString backup = git->resetToCommit(commitId);
-            QMessageBox::information(this, successTitle,
-                                     tr("You switched to a previous checkpoint, all newer checkpoints were backed up "
-                                        "to a git branch named %1")
-                                         .arg(backup));
-        } else if (ui->pushRestore->text() == tr("Restore selected files")) {
-            // Restore only selected files
-            git->revertFiles(commitId, listSelectedFiles());
-            QMessageBox::information(this, successTitle, stashMessage);
-        }
-    }
-
-    listCheckpoints();
-}
-
-void MainWindow::pushBack_clicked()
-{
-    if (!history.isEmpty()) {
-        backHistory.push(history.pop());
-    }
-    if (!history.isEmpty()) {
-        ui->editCurrentDir->setText(history.pop());
-    }
-    editCurrent_done();
-}
-
-void MainWindow::pushForward_clicked()
-{
-    if (!backHistory.isEmpty()) {
-        ui->editCurrentDir->setText(backHistory.pop());
-        editCurrent_done();
+    QMainWindow::changeEvent(event);
+    // Coming back from editing files elsewhere: show the latest state.
+    // (Not for system folders, which would ask for the password each time.)
+    if (event->type() == QEvent::ActivationChange && isActiveWindow() && !busy && !git.folder().isEmpty()
+        && !git.needsElevation() && pages->currentIndex() != WelcomePage && lastRefresh.isValid()
+        && lastRefresh.secsTo(QDateTime::currentDateTime()) >= 2 && !QApplication::activeModalWidget()) {
+        refresh();
     }
 }

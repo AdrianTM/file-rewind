@@ -75,9 +75,8 @@ find_package(Qt6 REQUIRED COMPONENTS
     LinguistTools
 )
 
-# Enable automatic MOC, UIC, and RCC processing
+# Enable automatic MOC and RCC processing
 set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
 # Define source files
@@ -87,6 +86,8 @@ set(SOURCES
     src/about.cpp
     src/cmd.cpp
     src/git.cpp
+    src/schedule.cpp
+    src/widgets.cpp
 )
 
 set(HEADERS
@@ -94,10 +95,8 @@ set(HEADERS
     src/about.h
     src/cmd.h
     src/git.h
-)
-
-set(UI_FILES
-    src/mainwindow.ui
+    src/schedule.h
+    src/widgets.h
 )
 
 set(RESOURCE_FILES
@@ -111,7 +110,6 @@ file(GLOB TRANSLATION_FILES "translations/*.ts")
 add_executable(restore-gui
     ${SOURCES}
     ${HEADERS}
-    ${UI_FILES}
     ${RESOURCE_FILES}
 )
 

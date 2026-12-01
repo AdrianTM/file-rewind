@@ -1,7 +1,7 @@
 /**********************************************************************
- *
+ *  git.h
  **********************************************************************
- * Copyright (C) 2023 MX Authors
+ * Copyright (C) 2023-2026 MX Authors
  *
  * Authors: Adrian
  *          MX Linux <http://mxlinux.org>
@@ -22,40 +22,97 @@
 #ifndef GIT_H
 #define GIT_H
 
-#include <QObject>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QList>
 #include <QString>
+#include <QStringList>
 
 #include "cmd.h"
 
-class Git : public QObject
+struct Checkpoint {
+    enum class Kind { Manual, Scheduled, Safety, Restore };
+    QString id; // full commit hash
+    QString label;
+    QDateTime when;
+    Kind kind {Kind::Manual};
+};
+
+// A difference between a checkpoint and the folder as it is now
+struct FileChange {
+    enum class Kind {
+        Modified, // file exists in both, content differs
+        Added,    // file exists now but not in the checkpoint
+        Deleted   // file existed in the checkpoint but is gone now
+    };
+    Kind kind {Kind::Modified};
+    QString path; // relative to the folder
+};
+
+// Keeps checkpoints of one folder in a git repository.
+//
+// New folders use a repository in a central store outside the folder:
+//   ~/.local/share/restore-gui/<name>-<hash>.git   (folders the user can write)
+//   /var/lib/restore-gui/<name>-<hash>.git         (system folders, run through pkexec)
+// Folders that already contain a .git directory (made by older versions of
+// this program) keep using it.
+class Git
 {
-    Q_OBJECT
+    Q_DECLARE_TR_FUNCTIONS(Git)
+
 public:
-    explicit Git(QObject *parent = nullptr);
-    [[nodiscard]] QString createBackupBranch();
-    [[nodiscard]] QString getEmailGit();
-    [[nodiscard]] QString getUserGit();
-    [[nodiscard]] QString resetToCommit(const QString &commit);
-    [[nodiscard]] QStringList getStatus(const QString &commit);
-    [[nodiscard]] bool hasModifiedFiles();
-    [[nodiscard]] static bool needElevation();
-    [[nodiscard]] QStringList listCommits();
-    void add(const QStringList &files);
-    void commit(const QStringList &files, const QString &message);
-    void popStash();
-    void rebaseToPrevious(const QString &commit);
-    void revertFiles(const QString &commit, const QStringList &files);
-    void setEmailGit(const QString &email);
-    void setUserGit(const QString &name);
-    void stash(const QStringList &files = QStringList());
+    enum class Storage { Central, InFolder };
+
+    Git() = default;
+    explicit Git(const QString &folder);
+
+    void setFolder(const QString &folder);
+    [[nodiscard]] QString folder() const { return workTree; }
+    [[nodiscard]] QString gitDir() const { return repoDir; }
+    [[nodiscard]] Storage storage() const { return storageMode; }
+    [[nodiscard]] bool needsElevation() const { return elevate; }
+    [[nodiscard]] bool folderExists() const;
+    [[nodiscard]] QString lastError() const { return error; }
+    [[nodiscard]] bool lastAuthCancelled() const { return authCancelled; }
+
+    [[nodiscard]] bool isProtected(); // has at least one checkpoint
+    [[nodiscard]] QList<Checkpoint> checkpoints();
+    [[nodiscard]] QList<FileChange> changesSince(const QString &id);
+    [[nodiscard]] QList<FileChange> unsavedChanges();
+    [[nodiscard]] QString diff(const QString &id, const QStringList &files);
+    [[nodiscard]] QByteArray fileContent(const QString &id, const QString &path, bool *ok = nullptr);
+    [[nodiscard]] qint64 storageSize();
+
+    enum class Result { Created, NothingToSave, Failed };
+    Result createCheckpoint(const QString &label, Checkpoint::Kind kind = Checkpoint::Kind::Manual,
+                            const QStringList &files = {});
+    // Both restore functions first save unsaved work as a safety checkpoint, so
+    // a restore can always be undone. safetyId receives that checkpoint (or the
+    // latest checkpoint if nothing needed saving).
+    bool restoreFolder(const Checkpoint &target, QString *safetyId = nullptr);
+    bool restoreFiles(const Checkpoint &target, const QStringList &files, QString *safetyId = nullptr);
+    bool deleteAllCheckpoints();
+
+    [[nodiscard]] static QString userStoreRoot();
+    [[nodiscard]] static QString systemStoreRoot();
+    [[nodiscard]] static QStringList protectedFolders(); // folders with a store in the user's central store
+    [[nodiscard]] static QString displayLabel(const Checkpoint &checkpoint);
 
 private:
-    Cmd cmd;
+    QString workTree;
+    QString repoDir;
+    Storage storageMode {Storage::Central};
+    bool elevate {false};
+    QString error;
+    bool authCancelled {false};
 
-    [[nodiscard]] QString getCurrentBranch();
-    [[nodiscard]] bool initialize();
-    [[nodiscard]] static bool isInitialized();
-    [[nodiscard]] bool isLargeDirectory();
+    CmdResult git(const QStringList &args, const QByteArray &input = {});
+    bool ensureRepo();
+    [[nodiscard]] bool repoExists();
+    [[nodiscard]] QString headId();
+    [[nodiscard]] static QString storeName(const QString &folder);
+    [[nodiscard]] static QString commitMessage(const QString &label, Checkpoint::Kind kind);
+    void setError(const CmdResult &result);
 };
 
 #endif // GIT_H

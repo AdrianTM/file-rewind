@@ -13,6 +13,7 @@ Depends: xdg-utils | mx-viewer,
          polkitd | policykit-1,
          ${misc:Depends},
          ${shlibs:Depends}
+Recommends: cron | cron-daemon
 Description: Git-based checkpoint and restore utility
  A GUI application that leverages Git to create and restore checkpoints
  within a directory. This tool allows users to easily track changes,

@@ -1,7 +1,7 @@
 /**********************************************************************
  *  main.cpp
  **********************************************************************
- * Copyright (C) 2023 MX Authors
+ * Copyright (C) 2023-2026 MX Authors
  *
  * Authors: Adrian
  *          MX Linux <http://mxlinux.org>
@@ -23,72 +23,125 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDebug>
-#include <QFile>
 #include <QIcon>
 #include <QLibraryInfo>
 #include <QLocale>
+#include <QLoggingCategory>
 #include <QTranslator>
 
-#include "mainwindow.h"
+#include <cstring>
+#include <memory>
 #include <unistd.h>
+
+#include "git.h"
+#include "mainwindow.h"
 
 #ifndef VERSION
     #define VERSION "?.?.?.?"
 #endif
 
+namespace
+{
+void loadTranslations(QCoreApplication &app)
+{
+    static QTranslator qtTran;
+    if (qtTran.load("qt_" + QLocale::system().name(), QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
+        QCoreApplication::installTranslator(&qtTran);
+    }
+    static QTranslator qtBaseTran;
+    if (qtBaseTran.load("qtbase_" + QLocale::system().name(), QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
+        QCoreApplication::installTranslator(&qtBaseTran);
+    }
+    static QTranslator appTran;
+    const QString name = QCoreApplication::applicationName() + "_" + QLocale::system().name();
+    // Installed location first, then next to the program (development builds)
+    if (appTran.load(name, "/usr/share/" + QCoreApplication::applicationName() + "/locale")
+        || appTran.load(name, QCoreApplication::applicationDirPath())) {
+        QCoreApplication::installTranslator(&appTran);
+    }
+    Q_UNUSED(app)
+}
+
+void setupParser(QCommandLineParser &parser, const QCommandLineOption &autoOption)
+{
+    parser.setApplicationDescription(QObject::tr(
+        "Keep checkpoints of a folder and bring back earlier versions of your files.\n\nUses git underneath; if you "
+        "need more options, use git directly or another git program."));
+    parser.addHelpOption();
+    parser.addVersionOption();
+    parser.addOption(autoOption);
+    parser.addPositionalArgument(QStringLiteral("<dir>"), QObject::tr("Folder to show when the program starts"));
+}
+
+// Used by scheduled tasks: save a checkpoint without opening a window
+int autoCheckpoint(const QString &folder)
+{
+    Git git(folder);
+    if (!git.folderExists()) {
+        qWarning().noquote() << "Folder not found:" << folder;
+        return EXIT_FAILURE;
+    }
+    const auto result = git.createCheckpoint(QObject::tr("Automatic checkpoint"), Checkpoint::Kind::Scheduled);
+    if (result == Git::Result::Failed) {
+        qWarning().noquote() << git.lastError();
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}
+} // namespace
+
 int main(int argc, char *argv[])
 {
-    if (getuid() == 0) {
+    // Scheduled checkpoints run from cron without a display
+    bool headless = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strncmp(argv[i], "--auto-checkpoint", 17) == 0) {
+            headless = true;
+        }
+    }
+
+    if (getuid() == 0 && !headless) {
         qputenv("XDG_RUNTIME_DIR", "/run/user/0");
         qunsetenv("SESSION_MANAGER");
     }
     // Set Qt platform to XCB (X11) if not already set and we're in X11 environment
-    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+    if (!headless && qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
         if (!qEnvironmentVariableIsEmpty("DISPLAY") && qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")) {
             qputenv("QT_QPA_PLATFORM", "xcb");
         }
     }
 
-    QApplication app(argc, argv);
+    std::unique_ptr<QCoreApplication> app;
+    if (headless) {
+        app = std::make_unique<QCoreApplication>(argc, argv);
+    } else {
+        app = std::make_unique<QApplication>(argc, argv);
+    }
+    QCoreApplication::setApplicationName(QStringLiteral("restore-gui"));
+    QCoreApplication::setApplicationVersion(QStringLiteral(VERSION));
+    QCoreApplication::setOrganizationName(QStringLiteral("MX-Linux"));
     if (getuid() == 0) {
         qputenv("HOME", "/root");
     }
-    QApplication::setOrganizationName(QStringLiteral("MX-Linux"));
-    QIcon appIcon = QIcon::fromTheme(QApplication::applicationName(), QIcon("/usr/share/pixmap/restore-gui.png"));
-    QApplication::setWindowIcon(appIcon);
+    loadTranslations(*app);
 
-    QTranslator qtTran;
-    if (qtTran.load("qt_" + QLocale::system().name(), QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
-        QApplication::installTranslator(&qtTran);
-    }
-
-    QTranslator qtBaseTran;
-    if (qtBaseTran.load("qtbase_" + QLocale::system().name(), QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
-        QApplication::installTranslator(&qtBaseTran);
-    }
-
-    QTranslator appTran;
-    if (appTran.load(QApplication::applicationName() + "_" + QLocale::system().name(),
-                     "/usr/share/" + QApplication::applicationName() + "/locale")) {
-        QApplication::installTranslator(&appTran);
-    }
-
+    const QCommandLineOption autoOption(QStringLiteral("auto-checkpoint"),
+                                        QObject::tr("Save a checkpoint of <dir> if anything changed, then exit "
+                                                    "(used for automatic checkpoints)"),
+                                        QStringLiteral("dir"));
     QCommandLineParser parser;
-    parser.setApplicationDescription(QObject::tr(
-        "Program that uses underlying git functionality to provide file snapshoting/restoring in a simplified "
-        "graphical interface.\n\nIf you need more options, use git directly or other git GUI programs."));
-    parser.addHelpOption();
-    parser.addVersionOption();
-    parser.addPositionalArgument(("<dir>"), QObject::tr("Starting path you want this app to display"));
-    parser.process(app);
+    setupParser(parser, autoOption);
+    parser.process(*app);
 
-    // if (getuid() != 0) {
-    MainWindow w(parser);
-    w.show();
+    if (parser.isSet(autoOption)) {
+        // cron mails any output to the user, so only report real problems
+        QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
+        return autoCheckpoint(parser.value(autoOption));
+    }
+
+    QApplication::setWindowIcon(
+        QIcon::fromTheme(QApplication::applicationName(), QIcon(QStringLiteral("/usr/share/pixmaps/restore-gui.png"))));
+    MainWindow window(parser);
+    window.show();
     return QApplication::exec();
-    //    } else {
-    //        QApplication::beep();
-    //        QMessageBox::critical(nullptr, QString(), QObject::tr("You must run this program as normal user."));
-    //        return EXIT_FAILURE;
-    //    }
 }

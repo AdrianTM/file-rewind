@@ -1,32 +1,48 @@
+/**********************************************************************
+ *  cmd.h
+ **********************************************************************
+ * Copyright (C) 2023-2026 MX Authors
+ *
+ * Authors: Adrian
+ *          MX Linux <http://mxlinux.org>
+ *
+ * This is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this package. If not, see <http://www.gnu.org/licenses/>.
+ **********************************************************************/
 #pragma once
 
-#include <QProcess>
+#include <QByteArray>
+#include <QString>
+#include <QStringList>
 
-class QTextStream;
+// Result of running an external program
+struct CmdResult {
+    int exitCode {-1};
+    QByteArray out;
+    QByteArray err;
+    bool authCancelled {false}; // pkexec was dismissed or not authorized
 
-class Cmd : public QProcess
-{
-    Q_OBJECT
-public:
-    explicit Cmd(QObject *parent = nullptr);
-    bool proc(const QString &cmd, const QStringList &args = {}, QString *output = nullptr,
-              const QByteArray *input = nullptr, bool quiet = false, bool elevate = false);
-    bool procAsRoot(const QString &cmd, const QStringList &args = {}, QString *output = nullptr,
-                    const QByteArray *input = nullptr, bool quiet = false);
-    bool run(const QString &cmd, QString *output = nullptr, const QByteArray *input = nullptr, bool quiet = false,
-             bool elevate = false);
-    bool runAsRoot(const QString &cmd, QString *output = nullptr, const QByteArray *input = nullptr,
-                   bool quiet = false);
-    [[nodiscard]] QString getOut(const QString &cmd, bool quiet = false, bool elevate = false);
-    [[nodiscard]] QString getOutAsRoot(const QString &cmd, bool quiet = false);
-
-signals:
-    void done();
-    void errorAvailable(const QString &err);
-    void outputAvailable(const QString &out);
-
-private:
-    QString out_buffer;
-    QString asRoot;
-    QString helper;
+    [[nodiscard]] bool ok() const { return exitCode == 0; }
+    [[nodiscard]] QString outText() const { return QString::fromUtf8(out).trimmed(); }
+    [[nodiscard]] QString errText() const { return QString::fromUtf8(err).trimmed(); }
 };
+
+// Runs programs with an argument list (never through a shell, so file names
+// with spaces or quotes are safe). The call blocks but keeps the event loop
+// running so the GUI repaints while git works.
+namespace Cmd
+{
+CmdResult run(const QString &program, const QStringList &args, bool elevate = false,
+              const QByteArray &input = {}, const QString &workDir = {});
+[[nodiscard]] bool isRoot();
+} // namespace Cmd
