@@ -188,6 +188,107 @@ private slots:
         QSettings::setPath(QSettings::NativeFormat, QSettings::SystemScope, roots.filePath("system-settings"));
     }
 
+    void translationRefreshKeepsCatalogs_data()
+    {
+        QTest::addColumn<bool>("desktop");
+        QTest::newRow("Qt") << false;
+        QTest::newRow("desktop") << true;
+    }
+
+    void translationRefreshKeepsCatalogs()
+    {
+        QFETCH(bool, desktop);
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString project = tmp.filePath("working copy/restore-gui");
+        const QString dir = desktop ? "/translations-desktop-file" : "/translations";
+        const QString prefix = desktop ? "po/restore-gui-desktop_" : "restore-gui_";
+        const QString suffix = desktop ? ".po" : ".ts";
+        const QString german = prefix + "de" + suffix;
+        const QString italian = prefix + "it" + suffix;
+        const QString spanish = prefix + "es" + suffix;
+        const QString catalogDir = project + dir + "/";
+        const QString tools = tmp.filePath("bin");
+        QVERIFY(QDir().mkpath(tools));
+        QVERIFY(QDir().mkpath(catalogDir + (desktop ? "po" : ".")));
+        QVERIFY(QDir().mkpath(project + "/scripts"));
+        QVERIFY(QFile::copy(QStringLiteral(SOURCE_DIR) + dir + "/get_translations", catalogDir + "get_translations"));
+        QVERIFY(QFile::copy(QStringLiteral(SOURCE_DIR "/scripts/refresh-translations"),
+                            project + "/scripts/refresh-translations"));
+        writeFile(catalogDir + german, "old German");
+        writeFile(catalogDir + italian, "keep Italian");
+        const QString readme = QFileInfo(catalogDir + italian).absolutePath() + "/README";
+        writeFile(readme, "catalog notes");
+        if (!desktop) {
+            writeFile(catalogDir + "restore-gui_en.ts", "original English");
+        }
+
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert("HOME", tmp.path());
+        env.insert("PATH", tools);
+        QVERIFY(QFile::link("/bin/bash", tools + "/bash"));
+        QVERIFY(QFile::link("/usr/bin/dirname", tools + "/dirname"));
+        auto refresh = [&] { return Cmd::run("/bin/bash", {catalogDir + "get_translations"}, {}, tmp.path(), &env); };
+        QVERIFY(refresh().err.contains("client (tx) is missing"));
+        QCOMPARE(readFile(catalogDir + german), "old German");
+
+        env.insert("PATH", tools + ":/usr/bin:/bin");
+        env.insert("CATALOG", german);
+        env.insert("NEW_CATALOG", spanish);
+        env.insert("STALE_NAME", QFileInfo(italian).fileName());
+        const QString filter = (desktop ? prefix : "./" + prefix) + "<lang>" + suffix;
+        env.insert("FILTER", filter);
+        QVERIFY(QDir().mkpath(catalogDir + ".tx"));
+        const QByteArray config = "[o:anticapitalista:p:antix-development:r:"
+            + QByteArray(desktop ? "restore-gui-desktop" : "restore-gui") + "]\nfile_filter = "
+            + QFile::encodeName(catalogDir + filter) + "\ntrans.de = "
+            + QFile::encodeName(catalogDir + german) + "\nminimum_perc = 42\n";
+        writeFile(catalogDir + ".tx/config", config);
+        writeFile(tools + "/tx", "#!/bin/sh\n"
+                  "grep -Fxq \"file_filter = $FILTER\" .tx/config || exit 1\n"
+                  "grep -Fxq 'minimum_perc = 42' .tx/config || exit 1\n"
+                  "if grep -q '^trans.de' .tx/config; then exit 1; fi\n"
+                  "test \"$RESULT\" != empty || exit 0\n"
+                  "printf 'new German' > \"$CATALOG\"\n"
+                  "printf 'new Spanish' > \"$NEW_CATALOG\"\n"
+                  "test \"$RESULT\" != failure\n");
+        writeFile(tools + "/lupdate", "#!/bin/bash\nprintf ' updated' >> \"${!#}\"\n"
+                                      "test \"$RESULT\" != lupdate-failure\n");
+        QVERIFY(QFile::setPermissions(tools + "/tx", QFile::ReadOwner | QFile::ExeOwner));
+        QVERIFY(QFile::setPermissions(tools + "/lupdate", QFile::ReadOwner | QFile::ExeOwner));
+        // Fail once the replacements are in place and the obsolete catalog is being removed.
+        writeFile(tools + "/mv", "#!/bin/sh\n"
+                  "if [ \"$RESULT\" = publish-failure ] && [ \"${3##*/}\" = \"$STALE_NAME\" ]; then exit 1; fi\n"
+                  "exec /bin/mv \"$@\"\n");
+        QVERIFY(QFile::setPermissions(tools + "/mv", QFile::ReadOwner | QFile::ExeOwner));
+        QStringList failures {"failure", "empty", "publish-failure"};
+        if (!desktop) {
+            failures << "lupdate-failure";
+        }
+        for (const QString &result : failures) {
+            env.insert("RESULT", result);
+            QVERIFY(!refresh().ok());
+            QCOMPARE(readFile(catalogDir + german), "old German");
+            QCOMPARE(readFile(catalogDir + italian), "keep Italian");
+            QVERIFY(!QFileInfo::exists(catalogDir + spanish));
+            if (!desktop) {
+                QCOMPARE(readFile(catalogDir + "restore-gui_en.ts"), "original English");
+            }
+        }
+
+        env.insert("RESULT", "success");
+        const auto result = refresh();
+        QVERIFY2(result.ok(), result.err.constData());
+        QCOMPARE(readFile(catalogDir + german), "new German");
+        QCOMPARE(readFile(catalogDir + spanish), "new Spanish");
+        QVERIFY(!QFileInfo::exists(catalogDir + italian));
+        QCOMPARE(readFile(readme), "catalog notes");
+        QCOMPARE(readFile(catalogDir + ".tx/config"), config);
+        if (!desktop) {
+            QCOMPARE(readFile(catalogDir + "restore-gui_en.ts"), "original English updated");
+        }
+    }
+
     void checkedFilesBelongToTheirFolder()
     {
         WindowEnvironment environment;
