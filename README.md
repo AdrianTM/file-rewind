@@ -10,6 +10,9 @@ A Qt6-based application for managing Git-based checkpoints and restoring functio
 - **Checkpoints of any folder**: save the state of all files in a folder, by hand or automatically (hourly, daily, weekly or at startup)
 - **Timeline of changes**: see what changed since any checkpoint, in plain words ("Changed", "New since then", "Deleted since then")
 - **Compare and peek**: view the changed lines of a text file, or open the old version of any file without restoring it
+- **Find a file**: search everything ever saved, including deleted files, and see every version of one file
+- **File manager integration**: "Earlier versions (Restore GUI)" in Thunar's Send To menu and Dolphin's context menu;
+  `restore-gui <file>` opens the versions of that file
 - **Restore that can always be undone**: restore single files or the whole folder; the current state is saved first and an Undo button is offered
 - **Deleted folders can come back**: checkpoints are stored outside the folder
 - **No Git knowledge or setup**: no name/e-mail prompts, no Git terms in the interface
@@ -60,7 +63,7 @@ sudo apt install restore-gui
 
 ## Usage
 
-1. Launch the application from the application menu, or run `restore-gui [folder]` in a terminal
+1. Launch the application from the application menu, or run `restore-gui [folder or file]` in a terminal
 2. Choose a folder and create the first checkpoint
 3. Create more checkpoints whenever you like (Ctrl+S), or turn on automatic checkpoints
 4. Select a checkpoint in the history to see what changed, compare files, open old versions, or restore

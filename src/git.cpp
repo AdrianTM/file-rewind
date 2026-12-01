@@ -26,7 +26,9 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QLocale>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
 #include <QSysInfo>
 
@@ -316,9 +318,8 @@ QList<Checkpoint> Git::checkpoints()
     if (!repoExists() || headId().isEmpty()) {
         return list;
     }
-    const CmdResult result
-        = git({QStringLiteral("log"), QStringLiteral("-z"), QStringLiteral("--no-show-signature"),
-               QStringLiteral("--format=%H%x1f%at%x1f%s%x1f%(trailers:key=%1,valueonly,separator=)").arg(kindTrailer)});
+    const CmdResult result = git({QStringLiteral("log"), QStringLiteral("-z"), QStringLiteral("--no-show-signature"),
+                                  QStringLiteral("--format=") + logFormat()});
     if (!result.ok()) {
         setError(result);
         return list;
@@ -326,17 +327,99 @@ QList<Checkpoint> Git::checkpoints()
     const auto records = result.out.split('\0');
     for (const QByteArray &record : records) {
         const QList<QByteArray> fields = record.split('\x1f');
-        if (fields.size() < 4) {
-            continue;
+        if (fields.size() >= 4) {
+            list.append(parseCheckpoint(fields));
         }
-        Checkpoint checkpoint;
-        checkpoint.id = QString::fromLatin1(fields.at(0).trimmed());
-        checkpoint.when = QDateTime::fromSecsSinceEpoch(fields.at(1).toLongLong());
-        checkpoint.label = QString::fromUtf8(fields.at(2));
-        checkpoint.kind = kindFromCommit(QString::fromUtf8(fields.at(3)).trimmed(), checkpoint.label);
-        list.append(checkpoint);
     }
     return list;
+}
+
+QString Git::logFormat()
+{
+    return QStringLiteral("%H%x1f%at%x1f%s%x1f%(trailers:key=%1,valueonly,separator=)").arg(kindTrailer);
+}
+
+Checkpoint Git::parseCheckpoint(const QList<QByteArray> &fields)
+{
+    Checkpoint checkpoint;
+    checkpoint.id = QString::fromLatin1(fields.at(0).trimmed());
+    checkpoint.when = QDateTime::fromSecsSinceEpoch(fields.at(1).toLongLong());
+    checkpoint.label = QString::fromUtf8(fields.at(2));
+    checkpoint.kind = kindFromCommit(QString::fromUtf8(fields.at(3)).trimmed(), checkpoint.label);
+    return checkpoint;
+}
+
+QList<FileVersion> Git::fileHistory(const QString &path)
+{
+    QList<FileVersion> versions;
+    if (!repoExists() || headId().isEmpty()) {
+        return versions;
+    }
+    // One record per checkpoint in which the file changed, followed by its status line
+    const CmdResult result
+        = git({QStringLiteral("log"), QStringLiteral("--no-show-signature"), QStringLiteral("--no-renames"),
+               QStringLiteral("--name-status"), QStringLiteral("--format=%x1e") + logFormat() + QStringLiteral("%x1f"),
+               QStringLiteral("--"), path});
+    if (!result.ok()) {
+        setError(result);
+        return versions;
+    }
+    for (const QByteArray &record : result.out.split('\x1e')) {
+        const QList<QByteArray> fields = record.split('\x1f');
+        if (fields.size() < 5) {
+            continue;
+        }
+        FileVersion version;
+        version.checkpoint = parseCheckpoint(fields);
+        const QByteArray status = fields.at(4).trimmed();
+        if (status.startsWith('A')) {
+            version.change = FileChange::Kind::Added;
+        } else if (status.startsWith('D')) {
+            version.change = FileChange::Kind::Deleted;
+        } else {
+            version.change = FileChange::Kind::Modified;
+        }
+        versions.append(version);
+    }
+    return versions;
+}
+
+QStringList Git::filesEverSaved()
+{
+    if (!repoExists() || headId().isEmpty()) {
+        return {};
+    }
+    const CmdResult result = git({QStringLiteral("log"), QStringLiteral("--no-show-signature"),
+                                  QStringLiteral("--no-renames"), QStringLiteral("--name-only"), QStringLiteral("-z"),
+                                  QStringLiteral("--format=")});
+    QSet<QString> unique;
+    for (const QByteArray &path : result.out.split('\0')) {
+        const QByteArray trimmed = path.trimmed();
+        if (!trimmed.isEmpty()) {
+            unique.insert(QString::fromUtf8(trimmed));
+        }
+    }
+    QStringList files(unique.cbegin(), unique.cend());
+    std::sort(files.begin(), files.end(), [](const QString &a, const QString &b) { return a.localeAwareCompare(b) < 0; });
+    return files;
+}
+
+QString Git::protectingFolder(const QString &path)
+{
+    // The nearest folder (the path itself or one above it) that has checkpoints
+    QString candidate = QFileInfo(path).absoluteFilePath();
+    while (!candidate.isEmpty()) {
+        Git git(candidate);
+        if (!git.needsElevation() && git.isProtected()) {
+            return git.folder();
+        }
+        const QString parent = QFileInfo(candidate).path();
+        if (parent == candidate) {
+            break;
+        }
+        candidate = parent;
+    }
+    return {};
 }
 
 QList<FileChange> Git::changesSince(const QString &id)
@@ -517,7 +600,7 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
         }
     }
 
-    if (createCheckpoint(tr("Before restoring to ‘%1’").arg(target.label), Checkpoint::Kind::Safety)
+    if (createCheckpoint(tr("Before restoring to ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Safety)
         == Result::Failed) {
         return false;
     }
@@ -532,7 +615,7 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
         setError(restored);
         return false;
     }
-    return createCheckpoint(tr("Restored to ‘%1’").arg(target.label), Checkpoint::Kind::Restore) != Result::Failed;
+    return createCheckpoint(tr("Restored to ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Restore) != Result::Failed;
 }
 
 bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QString *safetyId)
@@ -541,7 +624,7 @@ bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QStri
     if (files.isEmpty()) {
         return true;
     }
-    if (createCheckpoint(tr("Before restoring files from ‘%1’").arg(target.label), Checkpoint::Kind::Safety)
+    if (createCheckpoint(tr("Before restoring files from ‘%1’").arg(referenceName(target)), Checkpoint::Kind::Safety)
         == Result::Failed) {
         return false;
     }
@@ -559,8 +642,8 @@ bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QStri
         return false;
     }
     const QString label = files.size() == 1
-                              ? tr("Restored %1 from ‘%2’").arg(QFileInfo(files.first()).fileName(), target.label)
-                              : tr("Restored %n file(s) from ‘%1’", nullptr, int(files.size())).arg(target.label);
+                              ? tr("Restored %1 from ‘%2’").arg(QFileInfo(files.first()).fileName(), referenceName(target))
+                              : tr("Restored %n file(s) from ‘%1’", nullptr, int(files.size())).arg(referenceName(target));
     // git restore already staged the files (and removed the ones that did not exist then);
     // "git add" would fail on those removed paths, so commit just these paths directly
     QStringList commitArgs {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--no-verify"),
@@ -609,6 +692,16 @@ QStringList Git::protectedFolders()
     }
     folders.sort();
     return folders;
+}
+
+// How a checkpoint is named inside the label of a new one. Restores of restores
+// would nest quotes ("Restored to ‘Restored to …’"), so those are named by time.
+QString Git::referenceName(const Checkpoint &checkpoint)
+{
+    if (checkpoint.kind == Checkpoint::Kind::Restore || checkpoint.kind == Checkpoint::Kind::Safety) {
+        return tr("checkpoint of %1").arg(QLocale().toString(checkpoint.when, QLocale::ShortFormat));
+    }
+    return displayLabel(checkpoint);
 }
 
 QString Git::displayLabel(const Checkpoint &checkpoint)

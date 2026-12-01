@@ -8,3 +8,5 @@ restore-gui.svg		usr/share/icons/hicolor/scalable/apps
 scripts/*.policy        usr/share/polkit-1/actions
 scripts/helper          usr/lib/restore-gui
 obj-*/*.qm		usr/share/restore-gui/locale
+filemanager/thunar/restore-gui.desktop	usr/share/Thunar/sendto
+filemanager/dolphin/restore-gui.desktop	usr/share/kio/servicemenus

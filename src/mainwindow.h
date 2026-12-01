@@ -31,6 +31,7 @@
 #include "git.h"
 
 class ElidedLabel;
+class QCheckBox;
 class NotificationBar;
 class QComboBox;
 class QCommandLineParser;
@@ -90,6 +91,7 @@ private:
     QPushButton *pushCreate {};
     QSplitter *splitter {};
     QListWidget *timeline {};
+    QCheckBox *checkShowAutomatic {};
     QLabel *changesTitle {};
     QTreeWidget *changesTree {};
     QPushButton *pushCompare {};
@@ -152,7 +154,14 @@ private:
     [[nodiscard]] bool systemFolder() const;
     [[nodiscard]] bool validFolderChoice(const QString &path);
     [[nodiscard]] bool confirmLargeFolder();
-    [[nodiscard]] QString extractCheckpointVersion(const FileChange &change);
+    [[nodiscard]] QString extractVersion(const Checkpoint &checkpoint, const QString &file);
+    void openVersion(const Checkpoint &checkpoint, const QString &file);
+    void saveVersion(const Checkpoint &checkpoint, const QString &file, QWidget *parent);
+    void compareVersion(const Checkpoint &checkpoint, const QString &file, QWidget *parent);
+    [[nodiscard]] bool confirmRestoreFiles(const Checkpoint &target, const QList<FileChange> &changes, QWidget *parent);
+    void runRestoreFiles(const Checkpoint &target, const QStringList &files);
+    void showFileHistory(const QString &file);
+    void findFile();
     [[nodiscard]] QString formatSize(qint64 bytes) const;
     [[nodiscard]] QString describeChanges(const QList<FileChange> &changes) const;
     void addRecentFolder(const QString &path);

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Earlier versions (Restore GUI)
+Comment=See and bring back earlier versions of this file or folder
+Exec=restore-gui %f
+Icon=restore-gui
+MimeType=inode/directory;application/octet-stream;

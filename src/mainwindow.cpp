@@ -47,6 +47,7 @@
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QToolButton>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -192,13 +193,31 @@ MainWindow::MainWindow(const QCommandLineParser &argParser, QWidget *parent)
 
     const QStringList args = argParser.positionalArguments();
     QString start;
+    QString startFile;
     if (!args.isEmpty()) {
-        start = QFileInfo(args.first()).absoluteFilePath();
+        // A file or a sub-folder (e.g. from the file manager): show the protected folder it belongs to
+        const QFileInfo info(args.first());
+        const QString path = info.exists() ? info.canonicalFilePath() : info.absoluteFilePath();
+        const bool isFile = info.exists() && !info.isDir();
+        start = isFile ? QFileInfo(path).path() : path;
+        Git startGit(start);
+        if (!startGit.needsElevation() && !startGit.isProtected()) { // no password prompt before the window shows
+            const QString owner = Git::protectingFolder(start);
+            if (!owner.isEmpty()) {
+                start = owner;
+            }
+        }
+        if (isFile) {
+            startFile = QDir(start).relativeFilePath(path);
+        }
     } else {
         start = settings.value(QStringLiteral("lastFolder")).toString();
     }
     if (!start.isEmpty() && (QFileInfo(start).isDir() || Git(start).isProtected())) {
         openFolder(start);
+        if (!startFile.isEmpty() && !checkpointList.isEmpty()) {
+            QTimer::singleShot(0, this, [this, startFile] { showFileHistory(startFile); });
+        }
     } else {
         header->hide();
         pages->setCurrentIndex(WelcomePage);
@@ -283,6 +302,7 @@ QWidget *MainWindow::buildHeader()
     moreFont.setBold(true);
     pushMore->setFont(moreFont);
     auto *moreMenu = new QMenu(pushMore);
+    moreMenu->addAction(QIcon::fromTheme(QStringLiteral("edit-find")), tr("Find a file…"), this, &MainWindow::findFile);
     moreMenu->addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), tr("Refresh"), this, &MainWindow::refresh);
     moreMenu->addAction(folderThemeIcon(), tr("Open folder in file manager"), this, [this] {
         QDesktopServices::openUrl(QUrl::fromLocalFile(git.folder()));
@@ -450,8 +470,15 @@ QWidget *MainWindow::buildHistoryPage()
     auto *left = new QWidget(splitter);
     auto *leftLayout = new QVBoxLayout(left);
     leftLayout->setContentsMargins(0, 0, 0, 0);
+    auto *historyRow = new QHBoxLayout;
     auto *historyLabel = new QLabel(tr("<b>History</b>"), left);
-    leftLayout->addWidget(historyLabel);
+    auto *pushFind = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-find")), tr("Find a file…"), left);
+    pushFind->setToolTip(tr("Search all checkpoints for a file, including files that were deleted (Ctrl+F)"));
+    connect(pushFind, &QPushButton::clicked, this, &MainWindow::findFile);
+    historyRow->addWidget(historyLabel);
+    historyRow->addStretch();
+    historyRow->addWidget(pushFind);
+    leftLayout->addLayout(historyRow);
     timeline = new QListWidget(left);
     timeline->setItemDelegate(new TimelineDelegate(timeline));
     timeline->setUniformItemSizes(false);
@@ -459,6 +486,14 @@ QWidget *MainWindow::buildHistoryPage()
     timeline->setMinimumWidth(250);
     connect(timeline, &QListWidget::currentRowChanged, this, &MainWindow::showChangesForSelection);
     leftLayout->addWidget(timeline);
+    checkShowAutomatic = new QCheckBox(tr("Show automatic checkpoints"), left);
+    checkShowAutomatic->setChecked(settings.value(QStringLiteral("showAutomatic"), true).toBool());
+    connect(checkShowAutomatic, &QCheckBox::toggled, this, [this](bool on) {
+        settings.setValue(QStringLiteral("showAutomatic"), on);
+        const auto target = targetCheckpoint();
+        populateTimeline(nowSelected() || !target ? QString() : target->id);
+    });
+    leftLayout->addWidget(checkShowAutomatic);
     splitter->addWidget(left);
 
     // Right: what is different
@@ -562,6 +597,11 @@ void MainWindow::setupShortcuts()
         }
     });
     connect(new QShortcut(QKeySequence::Refresh, this), &QShortcut::activated, this, &MainWindow::refresh);
+    connect(new QShortcut(QKeySequence::Find, this), &QShortcut::activated, this, [this] {
+        if (pages->currentIndex() == HistoryPage) {
+            findFile();
+        }
+    });
     connect(new QShortcut(QKeySequence::Open, this), &QShortcut::activated, this, &MainWindow::chooseFolder);
     connect(new QShortcut(QKeySequence::HelpContents, this), &QShortcut::activated, this, &MainWindow::showHelp);
     connect(new QShortcut(QKeySequence::Quit, this), &QShortcut::activated, this, &MainWindow::close);
@@ -758,8 +798,16 @@ void MainWindow::populateTimeline(const QString &selectId)
     QString lastHeading;
     int selectRow = 0;
     QListWidgetItem *lastItem = now;
+    const bool showAutomatic = checkShowAutomatic->isChecked();
+    int automatic = 0;
     for (int i = 0; i < checkpointList.size(); ++i) {
         const Checkpoint &checkpoint = checkpointList.at(i);
+        if (checkpoint.kind == Checkpoint::Kind::Scheduled) {
+            ++automatic;
+            if (!showAutomatic) {
+                continue;
+            }
+        }
         const QString heading = dayHeading(checkpoint.when.date());
         if (heading != lastHeading) {
             auto *item = new QListWidgetItem(heading, timeline);
@@ -779,6 +827,8 @@ void MainWindow::populateTimeline(const QString &selectId)
         lastItem = item;
     }
     lastItem->setData(TimelineRole::IsLast, true);
+    checkShowAutomatic->setVisible(automatic > 0);
+    checkShowAutomatic->setText(tr("Show automatic checkpoints (%1)").arg(automatic));
     timeline->setCurrentRow(selectRow);
     blocker.unblock();
     showChangesForSelection();
@@ -1304,22 +1354,30 @@ void MainWindow::restoreWholeFolder()
 
 void MainWindow::restoreCheckedFiles()
 {
-    const auto targetPtr = targetCheckpoint();
+    const auto target = targetCheckpoint();
     const QList<FileChange> checked = checkedChanges();
-    if (!targetPtr || checked.isEmpty()) {
+    if (!target || checked.isEmpty() || !confirmRestoreFiles(*target, checked, this)) {
         return;
     }
-    const Checkpoint target = *targetPtr;
-    int removed = 0;
+    QStringList files;
     for (const FileChange &change : checked) {
+        files << change.path;
+    }
+    runRestoreFiles(*target, files);
+}
+
+bool MainWindow::confirmRestoreFiles(const Checkpoint &target, const QList<FileChange> &changes, QWidget *parent)
+{
+    int removed = 0;
+    for (const FileChange &change : changes) {
         removed += change.kind == FileChange::Kind::Added;
     }
-    QString question = checked.size() == 1
-                           ? tr("Bring back “%1” as it was at “%2”?")
-                                 .arg(htmlEscape(QFileInfo(checked.first().path).fileName()),
-                                      htmlEscape(Git::displayLabel(target)))
-                           : tr("Bring back %n file(s) as they were at “%1”?", nullptr, int(checked.size()))
-                                 .arg(htmlEscape(Git::displayLabel(target)));
+    const QString question = changes.size() == 1
+                                 ? tr("Bring back “%1” as it was at “%2”?")
+                                       .arg(htmlEscape(QFileInfo(changes.first().path).fileName()),
+                                            htmlEscape(Git::displayLabel(target)))
+                                 : tr("Bring back %n file(s) as they were at “%1”?", nullptr, int(changes.size()))
+                                       .arg(htmlEscape(Git::displayLabel(target)));
     QString info;
     if (removed) {
         info = tr("%n of these file(s) did not exist then and will be removed.", nullptr, removed) + ' ';
@@ -1327,19 +1385,16 @@ void MainWindow::restoreCheckedFiles()
     info += tr("Nothing is lost: the current versions are saved in a checkpoint first, so you can undo this.");
 
     QMessageBox box(QMessageBox::Question, tr("Restore files"), QStringLiteral("<b>%1</b>").arg(question),
-                    QMessageBox::Cancel, this);
+                    QMessageBox::Cancel, parent);
     box.setInformativeText(info);
     QPushButton *restore = box.addButton(tr("Restore"), QMessageBox::AcceptRole);
     box.setDefaultButton(restore);
     box.exec();
-    if (box.clickedButton() != restore) {
-        return;
-    }
+    return box.clickedButton() == restore;
+}
 
-    QStringList files;
-    for (const FileChange &change : checked) {
-        files << change.path;
-    }
+void MainWindow::runRestoreFiles(const Checkpoint &target, const QStringList &files)
+{
     QString safetyId;
     setBusy(true);
     const bool ok = git.restoreFiles(target, files, &safetyId);
@@ -1371,65 +1426,55 @@ void MainWindow::restoreCheckedFiles()
         });
 }
 
-QString MainWindow::extractCheckpointVersion(const FileChange &change)
+QString MainWindow::extractVersion(const Checkpoint &checkpoint, const QString &file)
 {
-    const auto target = targetCheckpoint();
-    if (!target || !tempDir.isValid()) {
+    if (!tempDir.isValid()) {
         return {};
     }
     bool ok = false;
-    const QByteArray content = git.fileContent(target->id, change.path, &ok);
+    const QByteArray content = git.fileContent(checkpoint.id, file, &ok);
     if (!ok) {
         showFailure(tr("The checkpoint version of this file could not be read."));
         return {};
     }
-    const QString dir = tempDir.path() + '/' + target->id.left(10);
+    const QString dir = tempDir.path() + '/' + checkpoint.id.left(10);
     QDir().mkpath(dir);
-    const QString path = dir + '/' + QFileInfo(change.path).fileName();
+    const QString path = dir + '/' + QFileInfo(file).fileName();
     QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner);
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QFile out(path);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         return {};
     }
-    file.write(content);
-    file.close();
+    out.write(content);
+    out.close();
     // Read-only, so nobody edits the temporary copy thinking it is the real file
     QFile::setPermissions(path, QFile::ReadOwner | QFile::ReadGroup);
     return path;
 }
 
-void MainWindow::openCheckpointVersion()
+void MainWindow::openVersion(const Checkpoint &checkpoint, const QString &file)
 {
-    const auto change = currentChange();
-    if (!change || change->kind == FileChange::Kind::Added) {
-        return;
-    }
-    const QString path = extractCheckpointVersion(*change);
+    const QString path = extractVersion(checkpoint, file);
     if (!path.isEmpty()) {
         QDesktopServices::openUrl(QUrl::fromLocalFile(path));
     }
 }
 
-void MainWindow::saveCheckpointVersion()
+void MainWindow::saveVersion(const Checkpoint &checkpoint, const QString &file, QWidget *parent)
 {
-    const auto change = currentChange();
-    const auto target = targetCheckpoint();
-    if (!change || !target || change->kind == FileChange::Kind::Added) {
-        return;
-    }
-    const QFileInfo info(change->path);
+    const QFileInfo info(file);
     const QString suggested
         = git.folder() + '/' + (info.path() == QLatin1String(".") ? QString() : info.path() + '/') + info.completeBaseName()
-          + QStringLiteral(" (%1)").arg(locale().toString(target->when.date(), QLocale::ShortFormat).replace('/', '-'))
+          + QStringLiteral(" (%1)").arg(locale().toString(checkpoint.when.date(), QLocale::ShortFormat).replace('/', '-'))
           + (info.suffix().isEmpty() ? QString() : '.' + info.suffix());
-    const QString destination = QFileDialog::getSaveFileName(this, tr("Save checkpoint version as"), suggested);
+    const QString destination = QFileDialog::getSaveFileName(parent, tr("Save checkpoint version as"), suggested);
     if (destination.isEmpty()) {
         return;
     }
     bool ok = false;
-    const QByteArray content = git.fileContent(target->id, change->path, &ok);
-    QFile file(destination);
-    if (!ok || !file.open(QIODevice::WriteOnly | QIODevice::Truncate) || file.write(content) != content.size()) {
+    const QByteArray content = git.fileContent(checkpoint.id, file, &ok);
+    QFile out(destination);
+    if (!ok || !out.open(QIODevice::WriteOnly | QIODevice::Truncate) || out.write(content) != content.size()) {
         showFailure(tr("The file could not be saved."));
         return;
     }
@@ -1438,22 +1483,282 @@ void MainWindow::saveCheckpointVersion()
     refresh();
 }
 
+void MainWindow::compareVersion(const Checkpoint &checkpoint, const QString &file, QWidget *parent)
+{
+    setBusy(true, false);
+    const QString diff = git.diff(checkpoint.id, {file});
+    setBusy(false, false);
+    const QString name = QFileInfo(file).fileName();
+    CompareDialog dialog(tr("Compare %1").arg(name),
+                         tr("<b>%1</b>: the version in “%2” compared with the file as it is now.")
+                             .arg(htmlEscape(name), htmlEscape(Git::displayLabel(checkpoint))),
+                         diff, parent);
+    dialog.exec();
+}
+
+void MainWindow::openCheckpointVersion()
+{
+    const auto change = currentChange();
+    const auto target = targetCheckpoint();
+    if (change && target && change->kind != FileChange::Kind::Added) {
+        openVersion(*target, change->path);
+    }
+}
+
+void MainWindow::saveCheckpointVersion()
+{
+    const auto change = currentChange();
+    const auto target = targetCheckpoint();
+    if (change && target && change->kind != FileChange::Kind::Added) {
+        saveVersion(*target, change->path, this);
+    }
+}
+
 void MainWindow::compareSelected()
 {
     const auto change = currentChange();
     const auto target = targetCheckpoint();
-    if (!change || !target || change->kind != FileChange::Kind::Modified) {
+    if (change && target && change->kind == FileChange::Kind::Modified) {
+        compareVersion(*target, change->path, this);
+    }
+}
+
+void MainWindow::showFileHistory(const QString &file)
+{
+    setBusy(true, false);
+    const QList<FileVersion> versions = git.fileHistory(file);
+    setBusy(false, false);
+    const QString name = QFileInfo(file).fileName();
+    const bool existsNow = QFileInfo::exists(git.folder() + '/' + file);
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("History of %1").arg(name));
+    dialog.resize(760, 480);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *title = new QLabel(&dialog);
+    title->setTextFormat(Qt::RichText);
+    title->setWordWrap(true);
+    title->setText(QStringLiteral("<b>%1</b><br><small>%2 · %3</small>")
+                       .arg(tr("History of “%1”").arg(htmlEscape(name)),
+                            tr("in %1").arg(htmlEscape(prettyPath(QFileInfo(git.folder() + '/' + file).path()))),
+                            existsNow ? tr("the file exists now") : tr("the file does not exist now")));
+    layout->addWidget(title);
+
+    auto *list = new QTreeWidget(&dialog);
+    list->setHeaderLabels({tr("Checkpoint"), tr("Saved"), tr("What happened to the file")});
+    list->setRootIsDecorated(false);
+    list->setColumnWidth(0, 300);
+    list->setColumnWidth(1, 200);
+    QFont bold = list->font();
+    bold.setBold(true);
+    for (int i = 0; i < versions.size(); ++i) {
+        const FileVersion &version = versions.at(i);
+        auto *item = new QTreeWidgetItem(list);
+        item->setText(0, Git::displayLabel(version.checkpoint));
+        item->setText(1, locale().toString(version.checkpoint.when, QLocale::ShortFormat));
+        QString what;
+        switch (version.change) {
+        case FileChange::Kind::Added:
+            what = tr("Added");
+            break;
+        case FileChange::Kind::Modified:
+            what = tr("Changed");
+            break;
+        case FileChange::Kind::Deleted:
+            what = tr("Deleted");
+            item->setToolTip(0, tr("The file was deleted here. Select the line below it to get the last "
+                                   "version before it was deleted."));
+            break;
+        }
+        item->setText(2, what);
+        item->setForeground(2, kindColor(version.change));
+        item->setFont(2, bold);
+        item->setData(0, Qt::UserRole, i);
+    }
+    if (versions.isEmpty()) {
+        auto *item = new QTreeWidgetItem(list);
+        item->setText(0, tr("This file is not in any checkpoint yet."));
+        item->setFlags(Qt::NoItemFlags);
+        item->setFirstColumnSpanned(true);
+    }
+    layout->addWidget(list, 1);
+
+    auto *hint = new QLabel(tr("<small>Each line is a checkpoint in which this file was different. "
+                               "Select one to open, compare or restore that version.</small>"),
+                            &dialog);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    auto *buttons = new QHBoxLayout;
+    auto *pushOpen = new QPushButton(tr("Open this version"), &dialog);
+    auto *pushSave = new QPushButton(tr("Save as…"), &dialog);
+    auto *pushCompareNow = new QPushButton(tr("Compare with now…"), &dialog);
+    auto *pushRestore = primaryButton(tr("Restore this version"), &dialog);
+    auto *pushClose = new QPushButton(tr("Close"), &dialog);
+    buttons->addWidget(pushOpen);
+    buttons->addWidget(pushSave);
+    buttons->addWidget(pushCompareNow);
+    buttons->addStretch();
+    buttons->addWidget(pushRestore);
+    buttons->addWidget(pushClose);
+    layout->addLayout(buttons);
+
+    auto selected = [&]() -> std::optional<FileVersion> {
+        const QTreeWidgetItem *item = list->currentItem();
+        if (!item || !item->data(0, Qt::UserRole).isValid()) {
+            return std::nullopt;
+        }
+        const FileVersion &version = versions.at(item->data(0, Qt::UserRole).toInt());
+        if (version.change == FileChange::Kind::Deleted) {
+            return std::nullopt; // no content at this point
+        }
+        return version;
+    };
+    auto update = [&] {
+        const bool usable = selected().has_value();
+        pushOpen->setEnabled(usable);
+        pushSave->setEnabled(usable);
+        pushCompareNow->setEnabled(usable && existsNow);
+        pushRestore->setEnabled(usable && git.folderExists());
+    };
+    connect(list, &QTreeWidget::currentItemChanged, &dialog, update);
+    connect(list, &QTreeWidget::itemActivated, &dialog, [&] {
+        if (const auto version = selected()) {
+            openVersion(version->checkpoint, file);
+        }
+    });
+    connect(pushOpen, &QPushButton::clicked, &dialog, [&] {
+        if (const auto version = selected()) {
+            openVersion(version->checkpoint, file);
+        }
+    });
+    connect(pushSave, &QPushButton::clicked, &dialog, [&] {
+        if (const auto version = selected()) {
+            saveVersion(version->checkpoint, file, &dialog);
+        }
+    });
+    connect(pushCompareNow, &QPushButton::clicked, &dialog, [&] {
+        if (const auto version = selected()) {
+            compareVersion(version->checkpoint, file, &dialog);
+        }
+    });
+    std::optional<FileVersion> toRestore;
+    connect(pushRestore, &QPushButton::clicked, &dialog, [&] {
+        const auto version = selected();
+        if (version
+            && confirmRestoreFiles(version->checkpoint,
+                                   {{existsNow ? FileChange::Kind::Modified : FileChange::Kind::Deleted, file}},
+                                   &dialog)) {
+            toRestore = version;
+            dialog.accept();
+        }
+    });
+    connect(pushClose, &QPushButton::clicked, &dialog, &QDialog::reject);
+
+    // Start on the newest version that has content
+    for (int i = 0; i < list->topLevelItemCount(); ++i) {
+        QTreeWidgetItem *item = list->topLevelItem(i);
+        if (item->data(0, Qt::UserRole).isValid()
+            && versions.at(item->data(0, Qt::UserRole).toInt()).change != FileChange::Kind::Deleted) {
+            list->setCurrentItem(item);
+            break;
+        }
+    }
+    update();
+    dialog.exec();
+    if (toRestore) {
+        runRestoreFiles(toRestore->checkpoint, {file});
+    }
+}
+
+void MainWindow::findFile()
+{
+    if (checkpointList.isEmpty()) {
         return;
     }
-    setBusy(true);
-    const QString diff = git.diff(target->id, {change->path});
-    setBusy(false);
-    const QString name = QFileInfo(change->path).fileName();
-    CompareDialog dialog(tr("Compare %1").arg(name),
-                         tr("<b>%1</b>: the version in “%2” compared with the file as it is now.")
-                             .arg(htmlEscape(name), htmlEscape(Git::displayLabel(*target))),
-                         diff, this);
-    dialog.exec();
+    setBusy(true, false);
+    const QStringList all = git.filesEverSaved();
+    setBusy(false, false);
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Find a file"));
+    dialog.resize(700, 480);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *intro = new QLabel(tr("Type part of a file name. Files that were deleted are found too."), &dialog);
+    intro->setWordWrap(true);
+    auto *search = new QLineEdit(&dialog);
+    search->setPlaceholderText(tr("File name"));
+    search->setClearButtonEnabled(true);
+    auto *results = new QTreeWidget(&dialog);
+    results->setHeaderLabels({tr("File"), tr("Now"), tr("In folder")});
+    results->setRootIsDecorated(false);
+    results->setUniformRowHeights(true);
+    results->setIconSize(QSize(20, 20));
+    results->setColumnWidth(0, 280);
+    results->setColumnWidth(1, 90);
+    auto *count = new QLabel(&dialog);
+    auto *buttons = new QHBoxLayout;
+    auto *pushHistory = primaryButton(tr("Show versions…"), &dialog);
+    auto *pushClose = new QPushButton(tr("Close"), &dialog);
+    buttons->addWidget(count, 1);
+    buttons->addWidget(pushHistory);
+    buttons->addWidget(pushClose);
+    layout->addWidget(intro);
+    layout->addWidget(search);
+    layout->addWidget(results, 1);
+    layout->addLayout(buttons);
+
+    constexpr int maxShown = 500;
+    QFont bold = results->font();
+    bold.setBold(true);
+    auto fill = [&](const QString &text) {
+        results->clear();
+        int found = 0;
+        for (const QString &path : all) {
+            if (!text.isEmpty() && !path.contains(text, Qt::CaseInsensitive)) {
+                continue;
+            }
+            if (++found > maxShown) {
+                continue;
+            }
+            const QFileInfo info(path);
+            const bool exists = QFileInfo::exists(git.folder() + '/' + path);
+            auto *item = new QTreeWidgetItem(results);
+            item->setText(0, info.fileName());
+            item->setIcon(0, iconForFile(path));
+            item->setToolTip(0, path);
+            item->setText(1, exists ? tr("Exists") : tr("Deleted"));
+            if (!exists) {
+                item->setForeground(1, kindColor(FileChange::Kind::Deleted));
+                item->setFont(1, bold);
+            }
+            item->setText(2, info.path() == QLatin1String(".") ? QString() : info.path());
+            item->setData(0, Qt::UserRole, path);
+        }
+        count->setText(found > maxShown ? tr("Showing %1 of %2 files; type more to narrow it down.")
+                                              .arg(maxShown)
+                                              .arg(found)
+                                        : tr("%n file(s) found", nullptr, found));
+        results->setCurrentItem(results->topLevelItem(0));
+        pushHistory->setEnabled(results->topLevelItemCount() > 0);
+    };
+    QString chosen;
+    auto choose = [&] {
+        if (const QTreeWidgetItem *item = results->currentItem()) {
+            chosen = item->data(0, Qt::UserRole).toString();
+            dialog.accept();
+        }
+    };
+    connect(search, &QLineEdit::textChanged, &dialog, fill);
+    connect(search, &QLineEdit::returnPressed, &dialog, choose);
+    connect(results, &QTreeWidget::itemActivated, &dialog, choose);
+    connect(pushHistory, &QPushButton::clicked, &dialog, choose);
+    connect(pushClose, &QPushButton::clicked, &dialog, &QDialog::reject);
+    fill(QString());
+    search->setFocus();
+    if (dialog.exec() == QDialog::Accepted && !chosen.isEmpty()) {
+        showFileHistory(chosen);
+    }
 }
 
 void MainWindow::openCurrentFile()
@@ -1506,6 +1811,9 @@ void MainWindow::changesContextMenu(const QPoint &pos)
     changesTree->setCurrentItem(item);
     const auto change = currentChange();
     QMenu menu(this);
+    const QString historyPath = change->path;
+    menu.addAction(tr("Show all versions of this file…"), this, [this, historyPath] { showFileHistory(historyPath); });
+    menu.addSeparator();
     QAction *compare = menu.addAction(tr("Compare with the current file"), this, &MainWindow::compareSelected);
     compare->setEnabled(change->kind == FileChange::Kind::Modified);
     QAction *openOld = menu.addAction(tr("Open checkpoint version"), this, &MainWindow::openCheckpointVersion);

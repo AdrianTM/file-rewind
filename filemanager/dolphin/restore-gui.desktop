@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Service
+MimeType=all/all;
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+Actions=earlierVersions;
+
+[Desktop Action earlierVersions]
+Name=Earlier versions (Restore GUI)
+Icon=restore-gui
+Exec=restore-gui %f

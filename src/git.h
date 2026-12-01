@@ -49,6 +49,12 @@ struct FileChange {
     QString path; // relative to the folder
 };
 
+// A checkpoint in which one particular file changed
+struct FileVersion {
+    Checkpoint checkpoint;
+    FileChange::Kind change {FileChange::Kind::Modified}; // Added = file created, Deleted = file removed
+};
+
 // Keeps checkpoints of one folder in a git repository.
 //
 // New folders use a repository in a central store outside the folder:
@@ -80,6 +86,8 @@ public:
     [[nodiscard]] QList<FileChange> changesSince(const QString &id);
     [[nodiscard]] QList<FileChange> unsavedChanges();
     [[nodiscard]] QString diff(const QString &id, const QStringList &files);
+    [[nodiscard]] QList<FileVersion> fileHistory(const QString &path); // newest first
+    [[nodiscard]] QStringList filesEverSaved(); // every path that appears in any checkpoint
     [[nodiscard]] QByteArray fileContent(const QString &id, const QString &path, bool *ok = nullptr);
     [[nodiscard]] qint64 storageSize();
 
@@ -97,6 +105,8 @@ public:
     [[nodiscard]] static QString systemStoreRoot();
     [[nodiscard]] static QStringList protectedFolders(); // folders with a store in the user's central store
     [[nodiscard]] static QString displayLabel(const Checkpoint &checkpoint);
+    [[nodiscard]] static QString protectingFolder(const QString &path);
+    [[nodiscard]] static QString referenceName(const Checkpoint &checkpoint);
 
 private:
     QString workTree;
@@ -112,6 +122,8 @@ private:
     [[nodiscard]] QString headId();
     [[nodiscard]] static QString storeName(const QString &folder);
     [[nodiscard]] static QString commitMessage(const QString &label, Checkpoint::Kind kind);
+    [[nodiscard]] static QString logFormat();
+    [[nodiscard]] static Checkpoint parseCheckpoint(const QList<QByteArray> &fields);
     void setError(const CmdResult &result);
 };
 

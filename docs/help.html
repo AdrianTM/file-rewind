@@ -56,6 +56,21 @@ day or week. A checkpoint is only made when something changed, so this does not 
 <p class="tip">Nothing is lost when you restore. Your files as they were just before are saved as
 a checkpoint first (“Before restoring…”), and the green message has an <b>Undo</b> button.</p>
 
+<h2>Finding one file</h2>
+<p>Click <b>Find a file…</b> (or press Ctrl+F) and type part of its name. Every file that was ever
+saved in a checkpoint is found, including files that were deleted since. Choose one and click
+<b>Show versions…</b>.</p>
+<p>The versions window lists every checkpoint in which that file was different. Select a line to
+open that version, save it under another name, compare it with the file as it is now, or click
+<b>Restore this version</b>. You can also open it by right-clicking a file in the list of changes
+and choosing <b>Show all versions of this file…</b>.</p>
+<p class="tip">From the file manager: right-click a file or folder and choose <b>Earlier versions
+(Restore GUI)</b> (in Thunar it is under <b>Send To</b>). For a file, its versions open directly.</p>
+
+<h2>Too many automatic checkpoints?</h2>
+<p>Untick <b>Show automatic checkpoints</b> under the history to see only the checkpoints you
+made yourself. Automatic checkpoints are kept; they are just hidden.</p>
+
 <h2>If the folder was deleted</h2>
 <p>Checkpoints are kept outside the folder, so they survive if the folder is deleted. Open the
 folder from <b>Change folder</b>; Restore GUI will say it no longer exists. Select a checkpoint and
