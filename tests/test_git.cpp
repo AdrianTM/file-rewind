@@ -2151,6 +2151,90 @@ private slots:
         QCOMPARE(readFile(dir.path() + "/doc"), QByteArray("first"));
     }
 
+    // ---- CODE_REVIEW item 6: personal checkpoint stores are private ----
+
+    void personalStoresArePrivate()
+    {
+        if (getuid() == 0) {
+            QSKIP("root keeps checkpoints in the system store");
+        }
+        // (the suite runs with umask 022, which would make new folders 0755)
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/secret", "key");
+        setMode(dir.path() + "/secret", 0600);
+        Git git(dir.path());
+        QCOMPARE(git.storage(), Git::Storage::Central);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        QCOMPARE(modeOf(Git::userStoreRoot()), mode_t(0700));
+        QCOMPARE(modeOf(git.gitDir()), mode_t(0700));
+
+        // Left open by an older version: tightened on the next checkpoint
+        setMode(Git::userStoreRoot(), 0775);
+        setMode(git.gitDir(), 0755);
+        writeFile(dir.path() + "/secret", "new key");
+        QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
+        QCOMPARE(modeOf(Git::userStoreRoot()), mode_t(0700));
+        QCOMPARE(modeOf(git.gitDir()), mode_t(0700));
+        // ...and as soon as the program starts (it lists the protected folders), hidden folders'
+        // stores included, but nothing that isn't one of this program's stores
+        QTemporaryDir parent;
+        const QString hidden = parent.path() + "/.config";
+        QVERIFY(QDir().mkpath(hidden));
+        writeFile(hidden + "/settings", "x");
+        Git hiddenGit(hidden);
+        QCOMPARE(hiddenGit.createCheckpoint("one"), Git::Result::Created);
+        QVERIFY(QFileInfo(hiddenGit.gitDir()).fileName().startsWith('.'));
+        const QString unrelated = Git::userStoreRoot() + "/unrelated.git";
+        runGit(Git::userStoreRoot(), {"init", "-q", "--bare", unrelated});
+        QVERIFY(QFileInfo(unrelated + "/config").exists());
+        for (const QString &path : {Git::userStoreRoot(), git.gitDir(), hiddenGit.gitDir(), unrelated}) {
+            setMode(path, 0755);
+        }
+        const QStringList listed = Git::protectedFolders();
+        QVERIFY(listed.contains(git.folder()));
+        QVERIFY(listed.contains(hiddenGit.folder()));
+        QCOMPARE(modeOf(Git::userStoreRoot()), mode_t(0700));
+        QCOMPARE(modeOf(git.gitDir()), mode_t(0700));
+        QCOMPARE(modeOf(hiddenGit.gitDir()), mode_t(0700));
+        QCOMPARE(modeOf(unrelated), mode_t(0755)); // not ours: listed nowhere, left alone
+        QVERIFY(QDir(unrelated).removeRecursively());
+
+        // A large (valid) settings file is read completely
+        {
+            QFile config(git.gitDir() + "/config");
+            QVERIFY(config.open(QIODevice::Append));
+            config.write("# " + QByteArray(1024 * 1024 + 10, 'x') + "\n");
+        }
+        setMode(git.gitDir(), 0755);
+        QVERIFY(Git::protectedFolders().contains(git.folder()));
+        QCOMPARE(modeOf(git.gitDir()), mode_t(0700));
+
+        // Even folders their owner can't read (but may change) are made private
+        setMode(Git::userStoreRoot(), 0355);
+        setMode(git.gitDir(), 0755);
+        QVERIFY(Git::protectedFolders().contains(git.folder()));
+        QCOMPARE(modeOf(Git::userStoreRoot()), mode_t(0700));
+        QCOMPARE(modeOf(git.gitDir()), mode_t(0700));
+        setMode(git.gitDir(), 0355);
+        QVERIFY(Git::protectedFolders().contains(git.folder()));
+        QCOMPARE(modeOf(git.gitDir()), mode_t(0700));
+
+        // A store root that is a symlink is not used, and nothing it points to is changed
+        QTemporaryDir elsewhere;
+        const QString target = elsewhere.path() + "/target";
+        QVERIFY(QDir().mkpath(target));
+        QProcess::execute("cp", {"-a", git.gitDir(), target + "/"});
+        const QString copied = target + '/' + QFileInfo(git.gitDir()).fileName();
+        setMode(target, 0755);
+        setMode(copied, 0755);
+        QVERIFY(QFile::link(target, elsewhere.path() + "/link"));
+        Git::setStoreRootsForTesting(elsewhere.path() + "/link", roots.path() + "/system");
+        QVERIFY(Git::protectedFolders().isEmpty());
+        Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
+        QCOMPARE(modeOf(target), mode_t(0755));
+        QCOMPARE(modeOf(copied), mode_t(0755));
+    }
+
     // Through the helper: the steps of one restore need the caller's same lock, not a later one,
     // and git's restore can't be run on its own
     void helperRestoreStepsNeedTheSameLock()

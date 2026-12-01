@@ -202,6 +202,50 @@ bool makePrivateDir(const QString &path)
     }
     return ::chmod(QFile::encodeName(path).constData(), 0700) == 0;
 }
+
+// The user's own checkpoint folders (their store root and personal stores) hold copies of private
+// files: created owner-only, and an existing one that is really the user's own folder is tightened
+// (also from older versions, which left them readable by everyone)
+// A descriptor of a real folder (a symlink is not opened) owned by this user, which needs no
+// permission on the folder itself; -1 otherwise (errno ENOENT if there is nothing there)
+int openOwnFolder(const QByteArray &path, int at = AT_FDCWD)
+{
+    const int fd = ::openat(at, path.constData(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st {};
+    if (fd >= 0 && (::fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::getuid())) {
+        ::close(fd);
+        errno = EPERM;
+        return -1;
+    }
+    return fd;
+}
+
+// Owner-only, on exactly the folder that descriptor holds (through its /proc entry, which names
+// that object, not a path that could be swapped)
+bool makePrivate(int fd)
+{
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        return false;
+    }
+    return (st.st_mode & 07777) == 0700
+           || ::chmod(QByteArray("/proc/self/fd/" + QByteArray::number(fd)).constData(), 0700) == 0;
+}
+
+bool makeOwnFolderPrivate(const QString &path, bool create)
+{
+    const QByteArray name = QFile::encodeName(path);
+    if (create && (!QDir().mkpath(QFileInfo(path).path()) || (::mkdir(name.constData(), 0700) != 0 && errno != EEXIST))) {
+        return false;
+    }
+    const int fd = openOwnFolder(name);
+    if (fd < 0) {
+        return !create && errno == ENOENT; // nothing to tighten yet
+    }
+    const bool ok = makePrivate(fd);
+    ::close(fd);
+    return ok;
+}
 } // namespace
 
 // As root: create the missing folders one at a time below an existing folder nobody else can write
@@ -538,11 +582,17 @@ bool Git::lockStore()
     // it also covers deleting the store. The helper uses the same file for system folders.
     const QString root = Cmd::isRoot() ? systemStoreRoot() : userStoreRoot();
     const QString lockDir = root + QStringLiteral("/locks");
-    if (Cmd::isRoot() && !makePrivateDir(root)) { // the system store holds copies of private files
+    // Both store roots hold copies of private files: owner-only, as is this folder's personal store
+    if (Cmd::isRoot() ? !makePrivateDir(root) : !makeOwnFolderPrivate(root, true)) {
         error = tr("Could not create the folder %1").arg(root);
         return false;
     }
-    if (!QDir().mkpath(root) || !makePrivateDir(lockDir)) {
+    if (!Cmd::isRoot() && storageMode == Storage::Central && repoDir.startsWith(root + '/')
+        && !makeOwnFolderPrivate(repoDir, false)) {
+        error = tr("Could not make the folder %1 private").arg(repoDir);
+        return false;
+    }
+    if (!makePrivateDir(lockDir)) {
         error = tr("Could not create the folder %1").arg(lockDir);
         return false;
     }
@@ -641,7 +691,9 @@ bool Git::ensureRepo()
     const QString storeRoot = QFileInfo(repoDir).path();
     if (storageMode == Storage::InFolder) {
         // nothing to create: "git init" makes .git inside the existing folder
-    } else if (storeRoot == systemStoreRoot() ? !makePrivateDir(storeRoot) : !QDir().mkpath(storeRoot)) {
+    } else if (storeRoot == systemStoreRoot() ? !makePrivateDir(storeRoot)
+                                              : (!makeOwnFolderPrivate(storeRoot, true)
+                                                 || !makeOwnFolderPrivate(repoDir, true))) {
         error = tr("Could not create the folder %1").arg(storeRoot);
         return false;
     }
@@ -2616,16 +2668,60 @@ QStringList Git::protectedFolders()
 {
     QStringList folders;
     const QString root = Cmd::isRoot() ? systemStoreRoot() : userStoreRoot();
-    QDirIterator it(root, {QStringLiteral("*.git")}, QDir::Dirs | QDir::NoDotAndDotDot);
-    while (it.hasNext()) {
-        const QString repo = it.next();
-        const CmdResult result = Cmd::run(gitProgram(), {QStringLiteral("config"), QStringLiteral("--file"),
-                                                         repo + QStringLiteral("/config"), QStringLiteral("--get"),
-                                                         configKey});
-        if (result.ok() && !result.outText().isEmpty()) {
-            folders << result.outText();
+    // Only a real folder of this user's own (root: root's), never through a symlink; the user's
+    // own is made private first (older versions left it readable by everyone)
+    const int rootFd = openOwnFolder(QFile::encodeName(root));
+    const bool usable = rootFd >= 0 && (Cmd::isRoot() || makePrivate(rootFd));
+    if (!usable) {
+        if (rootFd >= 0) {
+            ::close(rootFd);
         }
+        return folders;
     }
+    // Stores of hidden folders have hidden names too ("…/.config" -> ".config-<hash>.git")
+    QDirIterator it(root, {QStringLiteral("*.git")},
+                    QDir::Dirs | QDir::Hidden | QDir::NoSymLinks | QDir::NoDotAndDotDot);
+    while (it.hasNext()) {
+        it.next();
+        // A store of this program: a folder of this user's own, whose own regular config file binds
+        // it to a folder whose store has exactly this name. Only then is it made private.
+        const int repoFd = openOwnFolder(QFile::encodeName(it.fileName()), rootFd); // in that very root
+        if (repoFd < 0) {
+            continue;
+        }
+        QByteArray config;
+        const int configFd = ::openat(repoFd, "config", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        struct stat st {};
+        if (configFd >= 0 && ::fstat(configFd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::getuid()) {
+            char buffer[65536];
+            for (;;) { // all of it, every read checked
+                const ssize_t n = ::read(configFd, buffer, sizeof buffer);
+                if (n <= 0) {
+                    if (n < 0) {
+                        config.clear();
+                    }
+                    break;
+                }
+                config.append(buffer, n);
+            }
+        }
+        if (configFd >= 0) {
+            ::close(configFd);
+        }
+        const CmdResult result
+            = config.isEmpty() ? CmdResult {}
+                               : Cmd::run(gitProgram(), {QStringLiteral("config"), QStringLiteral("--file"),
+                                                         QStringLiteral("-"), QStringLiteral("-z"),
+                                                         QStringLiteral("--get"), configKey},
+                                          config);
+        const QString folder = result.ok() && result.out.endsWith('\0') ? QString::fromUtf8(result.out.chopped(1))
+                                                                        : QString();
+        if (!folder.isEmpty() && storeName(folder) == it.fileName() && (Cmd::isRoot() || makePrivate(repoFd))) {
+            folders << folder;
+        }
+        ::close(repoFd);
+    }
+    ::close(rootFd);
     folders.sort();
     return folders;
 }
