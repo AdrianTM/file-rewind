@@ -15,6 +15,7 @@
 # *   lock     STORE FOLDER              take the store lock for the calling program
 # *   unlock   STORE FOLDER              release it
 # *   schedule STORE FOLDER off|hourly|daily|weekly|startup
+# *   clean-schedules                   drop jobs older versions wrote (run on install/upgrade)
 # *
 # * Only the exact git command lines the program produces are accepted (see GIT_FORMS).
 # *
@@ -518,9 +519,31 @@ op_schedule() {
             die "$PROGRAM is not installed"
         fi
     fi
-    local folder=$2 store=$1
+    local folder=$2 store=$1 job=""
+    if [[ -n $pattern ]]; then
+        job="$pattern root $PROGRAM --auto-checkpoint $(cron_quote "$folder") --store $(cron_quote "$store")"
+    fi
+    rewrite_cron_file "$folder" "$job"
+}
 
-    # The whole read-change-write happens under one lock, so no other change is lost
+# A job exactly as this version writes it: a known time, root, the installed program, the folder
+# and its store. Anything else in the file (older versions wrote the program that happened to be
+# running, or ran git directly) is dropped whenever the file is rewritten.
+is_current_job() {
+    local line=$1 time rest="" quoted="'([^']|'\\\\'')*'"
+    for time in "0 * * * *" "30 12 * * *" "30 12 * * 1" "@reboot"; do
+        if [[ $line == "$time root $PROGRAM --auto-checkpoint '"* ]]; then
+            rest=${line#"$time root $PROGRAM --auto-checkpoint "}
+            break
+        fi
+    done
+    [[ -n $rest && $rest =~ ^${quoted}\ --store\ ${quoted}$ ]]
+}
+
+# Rewrites the cron file under its lock: keeps comments and current jobs of other folders, drops
+# the jobs of FOLDER (if given) and every job not in the current form, then adds JOB (if given)
+rewrite_cron_file() {
+    local folder=$1 job=$2
     make_private_store_root || die "cannot create $SYSTEM_STORE"
     make_lock_folder || die "cannot create the lock folder"
     local lockfd
@@ -528,38 +551,53 @@ op_schedule() {
         trusted_file "$SYSTEM_STORE/locks/cron.lock" || die "unexpected lock file"
     fi
     exec {lockfd}>>"$SYSTEM_STORE/locks/cron.lock" || die "cannot lock $CRON_FILE"
-    flock -w 20 "$lockfd" || die "busy"
+    flock -w "$LOCK_WAIT" "$lockfd" || die "busy"
 
-    local command legacy line tmp
-    # The job names both the folder and its store; the program checks the pair again when it runs
-    command="--auto-checkpoint $(cron_quote "$folder")"
-    legacy="cd $folder && git add . && git commit -m \"Scheduled checkpoint\""
+    local mine="" line tmp readfd
+    if [[ -n $folder ]]; then
+        mine=" --auto-checkpoint $(cron_quote "$folder") --store "
+    fi
     local -a lines=()
-    if [[ -f $CRON_FILE ]]; then
-        while IFS= read -r line || [[ -n $line ]]; do
-            if [[ $line != \#* && ($line == *" $command" || $line == *" $command --store "* || $line == *"$legacy"*) ]]; then
-                continue
+    if [[ -e $CRON_FILE || -L $CRON_FILE ]]; then
+        # The existing file must really be read before anything replaces or removes it
+        [[ -f $CRON_FILE && ! -L $CRON_FILE ]] || die "unexpected $CRON_FILE"
+        exec {readfd}<"$CRON_FILE" || die "cannot read $CRON_FILE"
+        # All of it, with cat's exit status checked: "read" can't tell a read error from the end
+        local content
+        content=$(cat <&"$readfd") || die "cannot read $CRON_FILE"
+        exec {readfd}<&-
+        while IFS= read -r line; do
+            if [[ $line == \#* || -z ${line//[[:space:]]/} ]]; then
+                lines+=("$line")
+            elif is_current_job "$line" && [[ -z $mine || $line != *"$mine"* ]]; then
+                lines+=("$line")
             fi
-            lines+=("$line")
-        done <"$CRON_FILE"
+        done <<<"$content"
     fi
     while ((${#lines[@]})) && [[ -z ${lines[-1]//[[:space:]]/} ]]; do
         unset 'lines[-1]'
     done
-    if [[ -n $pattern ]]; then
-        lines+=("$pattern root $PROGRAM $command --store $(cron_quote "$store")")
+    if [[ -n $job ]]; then
+        lines+=("$job")
     fi
     if ((${#lines[@]} == 0)); then
         rm -f -- "$CRON_FILE"
-        exit
+        return
     fi
     mkdir -p -- "$(dirname -- "$CRON_FILE")"
     # cron ignores file names containing a dot, so the temporary file is never run
     tmp=$(mktemp "$(dirname -- "$CRON_FILE")/.restore-gui.XXXXXX") || die "cannot write $CRON_FILE"
-    if ! printf '%s\n' "${lines[@]}" >"$tmp" || ! chmod 0644 -- "$tmp" || ! mv -f -- "$tmp" "$CRON_FILE"; then
+    if ! printf '%s\n' "${lines[@]}" >"$tmp" || ! chmod 0644 -- "$tmp" || ! mv -fT -- "$tmp" "$CRON_FILE"; then
         rm -f -- "$tmp"
         die "cannot write $CRON_FILE"
     fi
+}
+
+# Run by the package on install and upgrade: drops jobs left by older versions
+op_clean_schedules() {
+    (($# == 0)) || die "usage"
+    [[ -e $CRON_FILE ]] || exit 0
+    rewrite_cron_file "" ""
 }
 
 (($# >= 1)) || die "usage"
@@ -575,5 +613,6 @@ delete) op_delete "$@" ;;
 lock) op_lock "$@" ;;
 unlock) op_unlock "$@" ;;
 schedule) op_schedule "$@" ;;
+clean-schedules) op_clean_schedules "$@" ;;
 *) die "unknown operation" ;;
 esac

@@ -1227,6 +1227,138 @@ private slots:
         QVERIFY(!ok);
         QVERIFY(!QFile::exists(folder));
     }
+
+    // Jobs written by earlier versions (another program path, or git run directly) are dropped
+    // on install/upgrade and whenever the file is rewritten; current jobs are kept
+    void helperDropsOldSystemJobs_data()
+    {
+        QTest::addColumn<bool>("viaSchedule");
+        QTest::newRow("clean-schedules (install/upgrade)") << false;
+        QTest::newRow("scheduling another folder") << true;
+    }
+    void helperDropsOldSystemJobs()
+    {
+        QFETCH(bool, viaSchedule);
+        QTemporaryDir root;
+        QTemporaryDir parent;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        installProgram(root);
+        const QString program = root.path() + "/restore-gui";
+        const QString kept = parent.path() + "/kept";
+        const QString other = parent.path() + "/other";
+        QVERIFY(QDir().mkpath(kept));
+        QVERIFY(QDir().mkpath(other));
+        Git keptGit(kept);
+        QCOMPARE(keptGit.createCheckpoint("one"), Git::Result::Created);
+        Git otherGit(other);
+        QCOMPARE(otherGit.createCheckpoint("one"), Git::Result::Created);
+        const QByteArray current = "30 12 * * * root " + QFile::encodeName(program) + " --auto-checkpoint '"
+                                   + QFile::encodeName(kept) + "' --store '" + QFile::encodeName(keptGit.gitDir()) + "'";
+        const QString cron = root.path() + "/cron.d/restore-gui";
+        QVERIFY(QDir().mkpath(root.path() + "/cron.d"));
+        writeFile(cron, "# a comment\n"
+                        "0 * * * * root '/home/dev/build/restore-gui' --auto-checkpoint '/etc'\n"
+                        "0 * * * * root '/home/dev/build/restore-gui' --auto-checkpoint '/srv' --store '/var/lib/restore-gui/x.git'\n"
+                        "0 * * * * root cd /opt && git add . && git commit -m \"Scheduled checkpoint\"\n"
+                        + current + "\n");
+        if (viaSchedule) {
+            QVERIFY(Schedule::set(other, otherGit.gitDir(), true, Schedule::Frequency::Hourly));
+        } else {
+            QCOMPARE(Cmd::runHelper({"clean-schedules"}).exitCode, 0);
+        }
+        QByteArray expected = "# a comment\n" + current + "\n";
+        if (viaSchedule) {
+            expected += "0 * * * * root " + QFile::encodeName(program) + " --auto-checkpoint '"
+                        + QFile::encodeName(other) + "' --store '" + QFile::encodeName(otherGit.gitDir()) + "'\n";
+        }
+        QCOMPARE(readFile(cron), expected);
+    }
+
+    // An existing cron file that can't be read is never replaced or removed
+    void helperKeepsUnreadableCronFile()
+    {
+        if (getuid() == 0) {
+            QSKIP("root can read unreadable files");
+        }
+        QTemporaryDir root;
+        QTemporaryDir dir;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        installProgram(root);
+        Git git(dir.path());
+        writeFile(dir.path() + "/a.txt", "v1");
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const QString cron = root.path() + "/cron.d/restore-gui";
+        QVERIFY(QDir().mkpath(root.path() + "/cron.d"));
+        const QByteArray original = "0 * * * * root /usr/bin/restore-gui --auto-checkpoint '/x' --store '/y'\n";
+        writeFile(cron, original);
+        QFile::setPermissions(cron, QFileDevice::WriteOwner);
+        const int cleaned = Cmd::runHelper({"clean-schedules"}).exitCode;
+        const int scheduled = Cmd::runHelper({"schedule", git.gitDir(), git.folder(), "daily"}).exitCode;
+        QFile::setPermissions(cron, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        QCOMPARE(cleaned, 3);
+        QCOMPARE(scheduled, 3);
+        QCOMPARE(readFile(cron), original);
+    }
+
+    // The package's postinst fails (so dpkg reports it and retries) when the clean-up fails
+    void postinstReportsFailedCleanup()
+    {
+        QTemporaryDir root;
+        if (!useHelper(root)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        installProgram(root);
+        QFile file(QStringLiteral(SOURCE_DIR "/debian/postinst"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QByteArray script = file.readAll();
+        QVERIFY(script.contains("/usr/lib/restore-gui/helper clean-schedules"));
+        // The test helper's path arrives through the environment, quoted, so spaces in it are fine
+        script.replace("/usr/lib/restore-gui/helper", "/bin/bash \"$RESTORE_GUI_TEST_HELPER\"");
+        qputenv("RESTORE_GUI_TEST_HELPER", HELPER_PATH);
+        script.replace("#DEBHELPER#", "");
+        writeFile(root.path() + "/postinst", script);
+        const QString cron = root.path() + "/cron.d/restore-gui";
+        QVERIFY(QDir().mkpath(root.path() + "/cron.d"));
+        writeFile(cron, "0 * * * * root '/home/dev/build/restore-gui' --auto-checkpoint '/etc'\n");
+
+        // The cron lock is busy: configuration fails and the old job is still there
+        QVERIFY(QDir().mkpath(root.path() + "/var-lib-restore-gui/locks"));
+        int fd = -1;
+        QVERIFY(tryFlock(root.path() + "/var-lib-restore-gui/locks/cron.lock", &fd));
+        qputenv("RESTORE_GUI_HELPER_TEST_LOCK_WAIT", "1");
+        QProcess first;
+        first.start("/bin/sh", {root.path() + "/postinst", "configure"});
+        QVERIFY(first.waitForFinished(30000));
+        QVERIFY(first.exitCode() != 0);
+        QVERIFY(readFile(cron).contains("/home/dev/build"));
+
+        // A read error fails too: a test-only bash wrapper defines a failing "cat", then runs the
+        // real helper in the same shell (postinst itself still runs with /bin/sh)
+        ::close(fd);
+        const QByteArray before = readFile(cron);
+        writeFile(root.path() + "/failing-read-helper",
+                  "cat() { return 1; }\nsource \"$RESTORE_GUI_REAL_HELPER\" \"$@\"\n");
+        qputenv("RESTORE_GUI_REAL_HELPER", HELPER_PATH);
+        qputenv("RESTORE_GUI_TEST_HELPER", QFile::encodeName(root.path() + "/failing-read-helper"));
+        QProcess unreadable;
+        unreadable.start("/bin/sh", {root.path() + "/postinst", "configure"});
+        QVERIFY(unreadable.waitForFinished(30000));
+        qputenv("RESTORE_GUI_TEST_HELPER", HELPER_PATH);
+        QVERIFY(unreadable.exitCode() != 0);
+        QVERIFY(unreadable.readAllStandardError().contains("cannot read"));
+        QCOMPARE(readFile(cron), before);
+
+        // Retried once the lock is free and the file readable: succeeds and the old job is gone
+        QProcess retry;
+        retry.start("/bin/sh", {root.path() + "/postinst", "configure"});
+        QVERIFY(retry.waitForFinished(30000));
+        QCOMPARE(retry.exitCode(), 0);
+        QVERIFY(!QFile::exists(cron));
+    }
 };
 
 QTEST_GUILESS_MAIN(TestGit)
