@@ -2084,6 +2084,7 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
 
 bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
 {
+    warning.clear();
     error = folderEligibilityError(workTree);
     if (!error.isEmpty()) {
         return false;
@@ -2471,6 +2472,7 @@ bool Git::saveBeforeRestore(const Checkpoint &target, const QStringList &files, 
 
 bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QString *safetyId, QStringList *affected)
 {
+    warning.clear();
     error = folderEligibilityError(workTree);
     if (!error.isEmpty()) {
         return false;

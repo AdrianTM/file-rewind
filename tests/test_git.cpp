@@ -4272,6 +4272,36 @@ esac
         QVERIFY2(output.isEmpty(), output.constData());
     }
 
+    void elevatedRestoreClearsCheckpointWarning_data()
+    {
+        QTest::addColumn<bool>("wholeFolder");
+        QTest::newRow("selected files") << false;
+        QTest::newRow("whole folder") << true;
+    }
+
+    void elevatedRestoreClearsCheckpointWarning()
+    {
+        QFETCH(bool, wholeFolder);
+        QTemporaryDir dir, helperRoot, elsewhere;
+        if (!useHelper(helperRoot)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        const QString project = dir.filePath("project");
+        QVERIFY(QDir().mkdir(project));
+        runGit(project, {"init", "-q"});
+        writeFile(dir.filePath("notes"), "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("base"), Git::Result::Partial);
+        const Checkpoint base = git.checkpoints().first();
+        QVERIFY(git.lastWarning().contains("project"));
+        QVERIFY(QDir().rename(project, elsewhere.filePath("project")));
+        writeFile(dir.filePath("notes"), "new");
+        const bool ok = wholeFolder ? git.restoreFolder(base) : git.restoreFiles(base, {"notes"});
+        QVERIFY2(ok, qPrintable(git.lastError()));
+        QVERIFY2(git.lastWarning().isEmpty(), qPrintable(git.lastWarning()));
+        QCOMPARE(readFile(dir.filePath("notes")), QByteArray("old"));
+    }
+
     // A restore whose own closing checkpoint misses something is still a completed restore (with
     // Undo), and says so
     void restoreWithIncompleteClosingCheckpoint_data()
