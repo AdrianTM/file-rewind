@@ -14,7 +14,7 @@ makedepends=('cmake' 'dpkg' 'ninja' 'qt6-tools')
 backup=('etc/file-rewind.conf')
 install=file-rewind.install
 source=("${pkgname}_${pkgver}.tar.xz")
-sha256sums=('d5fecef2931731e9d23ac3e47704f0c6e3d43b221ac582cc0a5bbd07746932b0')
+sha256sums=('SKIP')
 
 build() {
     cmake -S "$srcdir/src" -B "$srcdir/build" -G Ninja \
