@@ -5,7 +5,9 @@ file-rewind \- save folder checkpoints and restore earlier versions of files
 .B file-rewind
 .RI [ path ]
 .br
-.B file-rewind \-\-auto-checkpoint
+.B file-rewind
+.RB [ \-\-daily ]
+.B \-\-auto-checkpoint
 .I folder
 .RB [ \-\-store
 .IR store ]
@@ -20,6 +22,11 @@ versions.
 .TP
 .BI \-\-auto-checkpoint " folder"
 Save a checkpoint if the folder has changed, then exit without opening a window.
+.TP
+.B \-\-daily
+Run a due daily checkpoint for the given folder and store.
+Cron checks every 15 minutes. A missed day is caught up at the next check.
+If a checkpoint fails, cron retries hourly and reports the first failure of the day.
 .TP
 .BI \-\-store " store"
 With \fB\-\-auto-checkpoint\fR, require the folder to use this existing

@@ -38,6 +38,7 @@
 #include "git.h"
 #include "mainwindow.h"
 #include "reminder.h"
+#include "schedule.h"
 
 #ifndef VERSION
     #define VERSION "?.?.?.?"
@@ -78,28 +79,6 @@ void setupParser(QCommandLineParser &parser, const QCommandLineOption &autoOptio
     parser.addPositionalArgument(QStringLiteral("<dir>"), QObject::tr("Folder to show when the program starts"));
 }
 
-// Used by scheduled tasks: save a checkpoint without opening a window
-int autoCheckpoint(const QString &folder, const QString &store)
-{
-    QString message;
-    bool incomplete = false;
-    const Git::Result result = Git::autoCheckpoint(folder, store, &message, &incomplete);
-    if (!message.isEmpty()) { // cron mails it
-        qWarning().noquote() << message;
-    }
-    // 1 failed, 2 a checkpoint without everything, 3 no new checkpoint needed but something left out
-    switch (result) {
-    case Git::Result::Failed:
-        return EXIT_FAILURE;
-    case Git::Result::Partial:
-        return 2;
-    case Git::Result::NothingToSave:
-        return incomplete ? 3 : EXIT_SUCCESS;
-    case Git::Result::Created:
-        break;
-    }
-    return EXIT_SUCCESS;
-}
 // Run as root by the privileged helper (scripts/helper) for system folders: records or applies file
 // metadata, deriving everything from the trusted store and the folder (the same checks as scheduled
 // runs as root). Arguments:
@@ -184,7 +163,8 @@ int main(int argc, char *argv[])
     // Scheduled checkpoints run from cron without a display
     bool headless = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::strncmp(argv[i], "--auto-checkpoint", 17) == 0 || std::strcmp(argv[i], "--remind") == 0) {
+        if (std::strncmp(argv[i], "--auto-checkpoint", 17) == 0 || std::strcmp(argv[i], "--remind") == 0
+            || std::strcmp(argv[i], "--daily") == 0) {
             headless = true;
         }
     }
@@ -233,8 +213,15 @@ int main(int argc, char *argv[])
     QCommandLineParser parser;
     setupParser(parser, autoOption, remindOption);
     parser.addOption(storeOption);
+    const QCommandLineOption dailyOption(QStringLiteral("daily"),
+        QObject::tr("Run a due daily checkpoint (requires --auto-checkpoint and --store)"));
+    parser.addOption(dailyOption);
     parser.process(*app);
 
+    if (parser.isSet(dailyOption)) {
+        QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
+        return Schedule::runCheckpoint(parser.value(autoOption), parser.value(storeOption), true);
+    }
     if (parser.isSet(remindOption)) {
         QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
         const int delay = qEnvironmentVariableIsSet("FILE_REWIND_REMIND_DELAY")
@@ -246,7 +233,7 @@ int main(int argc, char *argv[])
     if (parser.isSet(autoOption)) {
         // cron mails any output to the user, so only report real problems
         QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
-        return autoCheckpoint(parser.value(autoOption), parser.value(storeOption));
+        return Schedule::runCheckpoint(parser.value(autoOption), parser.value(storeOption), false);
     }
 
     QApplication::setWindowIcon(

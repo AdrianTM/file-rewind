@@ -66,8 +66,8 @@ checkpoints are lost too. Keep a copy of important files on another drive as wel
       it needs about as much free disk space as the folder itself (File Rewind warns you first if
       the folder is large). Later checkpoints are much quicker and only use space for what
       changed.</li>
-  <li>At the bottom of the window, set <b>Automatic checkpoints</b> to <i>Every day</i> or
-      <i>Every hour</i>, so you don't have to remember. See
+  <li>Leave <b>Save a checkpoint every day</b> checked when creating the first checkpoint
+      to turn on daily protection. You can change the frequency later at the bottom of the window. See
       <a href="#automatic">Automatic checkpoints</a>.</li>
   <li>Work on your files as usual. Before a big change, click <b>Create checkpoint…</b> as
       well.</li>
@@ -109,13 +109,15 @@ told so and nothing is added.</p>
 checkpoints</b> at the bottom of the window:</p>
 <table>
   <tr><th>Every hour</th><td>at the start of every hour</td></tr>
-  <tr><th>Every day</th><td>every day at 12:30</td></tr>
+  <tr><th>Every day</th><td>once a day while the computer is on, including after a missed day</td></tr>
   <tr><th>Every week</th><td>every Monday at 12:30</td></tr>
   <tr><th>When the computer starts</th><td>each time the computer is switched on</td></tr>
 </table>
 <p>As with checkpoints you make yourself, one is only made when something changed, so this does not
-waste space. The computer must be on at that time; if it is off, that checkpoint is skipped and the
-next one happens as usual. You don't need to keep File Rewind open.</p>
+waste space. For daily checkpoints, File Rewind checks every 15 minutes whether one is due.
+If the computer has been off for several days, one checkpoint saves the current changes.
+If the folder is unavailable, File Rewind tries again after an hour.
+Hourly and weekly checkpoints need the computer to be on at the scheduled time. You don't need to keep File Rewind open.</p>
 <p>Automatic checkpoints are marked <i>automatic</i> in History. If they crowd the list, untick
 <b>Show automatic checkpoints</b> under History to see only the ones you made yourself. Hidden
 checkpoints are still kept.</p>

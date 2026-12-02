@@ -1,5 +1,8 @@
 // Tests for the checkpoint store (src/git.cpp). Build with -DBUILD_TESTING=ON, run with ctest.
 #include <QFile>
+#include <QCheckBox>
+#include <QLabel>
+#include "widgets.h"
 #include <QCommandLineParser>
 #include <QCryptographicHash>
 #include <QDesktopServices>
@@ -471,6 +474,159 @@ private slots:
         return warning;
     }
 
+    void firstCheckpointDailyChoice_data()
+    {
+        QTest::addColumn<QString>("choice");
+        QTest::newRow("default on") << "on";
+        QTest::newRow("opt out") << "off";
+        QTest::newRow("scheduler unavailable") << "fail";
+    }
+    void firstCheckpointDailyChoice()
+    {
+        if (Cmd::isRoot()) {
+            QSKIP("personal schedules");
+        }
+        QFETCH(QString, choice);
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QTemporaryDir dir, jobs;
+        const QString tab = jobs.filePath("table");
+        writeFile(tab, "");
+        const EnvOverride testTable("FILE_REWIND_TEST_TABLE", QFile::encodeName(tab));
+        const QString cron = jobs.filePath("crontab");
+        writeFile(cron, "#!/bin/sh\nif [ \"$1\" = -l ]; then cat \"$FILE_REWIND_TEST_TABLE\"; else cat > \"$FILE_REWIND_TEST_TABLE\"; fi\n");
+        setMode(cron, choice == "fail" ? 0600 : 0700);
+        Schedule::setUserCrontabForTesting(cron);
+        writeFile(dir.filePath("notes"), "first");
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", dir.path()});
+        MainWindow window(parser);
+        QVERIFY(window.checkDaily->isChecked());
+        if (choice == "off") {
+            window.checkDaily->setChecked(false);
+        }
+        window.createFirstCheckpoint();
+        QCOMPARE(window.git.checkpoints().size(), 1);
+        QCOMPARE(Schedule::current(dir.path(), false), choice == "on" ? Schedule::Frequency::Daily : Schedule::Frequency::Off);
+        if (choice == "fail") {
+            QString notice;
+            for (const auto *label : window.notification->findChildren<QLabel *>()) {
+                notice += label->text();
+            }
+            QVERIFY2(notice.contains("Daily checkpoints could not be turned on"), qPrintable(notice));
+        }
+        if (choice == "on") {
+            QVERIFY(readFile(tab).startsWith("*/15 * * * * test ! -x "));
+            QVERIFY(readFile(tab).contains(" || "));
+            QVERIFY(readFile(tab).contains(" --daily --auto-checkpoint "));
+            QVERIFY(Schedule::set(dir.path(), window.git.gitDir(), false, Schedule::Frequency::Off));
+        }
+        QVERIFY(window.openFolder(dir.path()));
+        QCOMPARE(readFile(tab), "");
+    }
+
+    void dailyCheckpointCatchesUp()
+    {
+        if (Cmd::isRoot()) {
+            QSKIP("The subprocess must use the temporary personal store root");
+        }
+        QTemporaryDir home, parent;
+        const QString folder = parent.filePath("it's 100% $notes");
+        QVERIFY(QDir().mkpath(folder));
+        initRepo(folder);
+        const QString store = folder + "/.git";
+        const QString notes = folder + "/notes";
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert("HOME", home.path());
+        env.insert("XDG_DATA_HOME", home.path());
+        // Keep the child around local noon, so the hourly retry fixture also works just after midnight.
+        env.insert("TZ", "UTC" + QString::number(QDateTime::currentDateTimeUtc().time().hour() - 12));
+        auto run = [&] {
+            return Cmd::run(FILE_REWIND_BINARY, {"--daily", "--auto-checkpoint", folder, "--store", store}, {}, {}, &env);
+        };
+        writeFile(notes, "one");
+        const auto first = run();
+        QVERIFY2(first.ok(), first.err.constData());
+        QCOMPARE(runGit(folder, {"show", "HEAD:notes"}), "one");
+        writeFile(notes, "two");
+        QVERIFY(run().ok());
+        QCOMPARE(runGit(folder, {"show", "HEAD:notes"}), "one");
+        const QDir spool(home.filePath("file-rewind/daily"));
+        const auto stamps = spool.entryList(QDir::Files);
+        QCOMPARE(stamps.size(), 1);
+        const QByteArray id = QCryptographicHash::hash(folder.toUtf8() + '\0' + store.toUtf8(),
+                                                       QCryptographicHash::Sha256).toHex();
+        QCOMPARE(stamps.first(), QString::fromLatin1(id));
+        const QString stampPath = spool.filePath(stamps.first());
+        struct stat st {};
+        QVERIFY(::lstat(QFile::encodeName(spool.path()).constData(), &st) == 0);
+        QCOMPARE(st.st_mode & 0777U, 0700U);
+        QVERIFY(::lstat(QFile::encodeName(stampPath).constData(), &st) == 0);
+        QCOMPARE(st.st_mode & 0777U, 0600U);
+        writeFile(stampPath, "20000101\n");
+        int lockFd = -1;
+        QVERIFY(tryFlock(stampPath, &lockFd));
+        const auto concurrent = run();
+        ::close(lockFd);
+        QVERIFY(concurrent.ok());
+        QVERIFY(concurrent.err.isEmpty());
+        QCOMPARE(runGit(folder, {"show", "HEAD:notes"}), "one");
+        QCOMPARE(readFile(stampPath), "20000101\n");
+        QVERIFY(run().ok());
+        QCOMPARE(runGit(folder, {"show", "HEAD:notes"}), "two");
+        QCOMPARE(runGit(folder, {"rev-list", "--count", "HEAD"}).trimmed(), "2");
+        QVERIFY(QDir().rename(store, parent.filePath("offline-store")));
+        writeFile(notes, "three");
+        writeFile(stampPath, "20000101\n");
+        const auto removed = run();
+        QCOMPARE(removed.exitCode, 1);
+        QVERIFY(!removed.err.isEmpty());
+        QVERIFY(!QFileInfo::exists(store));
+        const auto backedOff = run();
+        QVERIFY(backedOff.ok());
+        QVERIFY(backedOff.err.isEmpty());
+        auto allowRetry = [&] {
+            const auto state = readFile(stampPath).split('\n');
+            QCOMPARE(state.first(), "20000101"); // failures preserve the last completed date
+            const auto failure = QDateTime::fromString(QString::fromLatin1(state.value(1)), Qt::ISODate);
+            QVERIFY(failure.isValid());
+            writeFile(stampPath, state.first() + '\n' + failure.addSecs(-3700).toString(Qt::ISODate).toLatin1() + '\n');
+        };
+        allowRetry();
+        const auto stillMissing = run();
+        QCOMPARE(stillMissing.exitCode, 1);
+        QVERIFY(stillMissing.err.isEmpty());
+        allowRetry();
+        QVERIFY(QDir().rename(parent.filePath("offline-store"), store));
+        QVERIFY(run().ok());
+        QCOMPARE(runGit(folder, {"show", "HEAD:notes"}), "three");
+        QCOMPARE(spool.entryList(QDir::Files), stamps);
+
+        writeFile(folder + "/secret", "private");
+        setMode(folder + "/secret", 0000);
+        writeFile(notes, "four");
+        writeFile(stampPath, "20000101\n");
+        const auto partial = run();
+        QCOMPARE(partial.exitCode, 2);
+        QVERIFY(partial.err.contains("secret"));
+        QCOMPARE(runGit(folder, {"show", "HEAD:notes"}), "four");
+        const auto alreadySaved = run();
+        QVERIFY(alreadySaved.ok());
+        QVERIFY(alreadySaved.err.isEmpty());
+
+        const QString other = home.filePath("unrelated");
+        writeFile(other, "leave this alone");
+        QVERIFY(QFile::remove(stampPath));
+        QVERIFY(QFile::link(other, stampPath));
+        QCOMPARE(run().exitCode, 1);
+        QCOMPARE(readFile(other), "leave this alone");
+        QVERIFY(QFile::remove(stampPath));
+        QVERIFY(QDir().rmdir(spool.path()));
+        QVERIFY(QFile::link(parent.path(), spool.path()));
+        QCOMPARE(run().exitCode, 1);
+        QVERIFY(!QFileInfo::exists(parent.filePath(stamps.first())));
+    }
+
     void deletionChecksPersonalSchedule_data()
     {
         QTest::addColumn<QString>("mode");
@@ -573,7 +729,7 @@ esac
         Git git(dir.path());
         writeFile(dir.filePath("notes"), "mine");
         QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
-        QVERIFY(Schedule::set(dir.path(), git.gitDir(), true, Schedule::Frequency::Daily));
+        QVERIFY(Schedule::set(dir.path(), git.gitDir(), true, Schedule::Frequency::Hourly));
         QCommandLineParser parser;
         parser.process(QStringList {"test", dir.path()});
         MainWindow window(parser);
@@ -582,7 +738,7 @@ esac
         setMode(cronDir, 0500);
         QVERIFY(confirmDeletion(window).contains("checkpoints were kept"));
         QCOMPARE(git.checkpoints().size(), 1);
-        QCOMPARE(Schedule::current(dir.path(), true), Schedule::Frequency::Daily);
+        QCOMPARE(Schedule::current(dir.path(), true), Schedule::Frequency::Hourly);
         setMode(cronDir, 0700);
         QCOMPARE(confirmDeletion(window), QString());
         QCOMPARE(Schedule::current(dir.path(), true), Schedule::Frequency::Off);
@@ -1448,9 +1604,15 @@ esac
 
         installProgram(root);
         QVERIFY(Schedule::set(folder, git.gitDir(), true, Schedule::Frequency::Daily, &error));
-        QCOMPARE(readFile(cron), "30 12 * * * root " + QFile::encodeName(root.path()) + "/file-rewind --auto-checkpoint '"
+        const QByteArray program = QFile::encodeName(root.filePath("file-rewind"));
+        QCOMPARE(readFile(cron), "*/15 * * * * root test ! -x " + program + " || " + program + " --daily --auto-checkpoint '"
                                      + QFile::encodeName(parent.path()) + "/it'\\''s 100\\%' --store '"
                                      + QFile::encodeName(git.gitDir()) + "'\n");
+        QVERIFY(QFile::remove(root.filePath("file-rewind")));
+        const auto command = readFile(cron).mid(QByteArray("*/15 * * * * root ").size());
+        const auto uninstalled = Cmd::run("/bin/sh", {"-s"}, command);
+        QVERIFY(uninstalled.ok());
+        QVERIFY(uninstalled.err.isEmpty());
         QVERIFY(Schedule::set(folder, git.gitDir(), true, Schedule::Frequency::Off, &error));
         QVERIFY(!QFile::exists(cron));
     }
@@ -2028,7 +2190,7 @@ esac
         }
         QByteArray expected = "# a comment\n" + current + "\n";
         if (viaSchedule) {
-            expected += "0 * * * * root " + QFile::encodeName(program) + " --auto-checkpoint '"
+            expected += "0 * * * * root test ! -x " + QFile::encodeName(program) + " || " + QFile::encodeName(program) + " --auto-checkpoint '"
                         + QFile::encodeName(other) + "' --store '" + QFile::encodeName(otherGit.gitDir()) + "'\n";
         }
         QCOMPARE(readFile(cron), expected);

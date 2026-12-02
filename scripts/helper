@@ -693,7 +693,7 @@ op_schedule() {
     case $frequency in
     off) pattern="" ;;
     hourly) pattern="0 * * * *" ;;
-    daily) pattern="30 12 * * *" ;;
+    daily) pattern="*/15 * * * *" ;;
     weekly) pattern="30 12 * * 1" ;;
     startup) pattern="@reboot" ;;
     *) die "invalid frequency" ;;
@@ -706,9 +706,12 @@ op_schedule() {
         # Jobs only ever run the installed program, never one a user could replace
         require_installed_program
     fi
-    local folder=$2 store=$1 job=""
+    local folder=$2 store=$1 job="" daily=""
+    if [[ $frequency == daily ]]; then
+        daily=" --daily"
+    fi
     if [[ -n $pattern ]]; then
-        job="$pattern root $PROGRAM --auto-checkpoint $(cron_quote "$folder") --store $(cron_quote "$store")"
+        job="$pattern root test ! -x $PROGRAM || $PROGRAM$daily --auto-checkpoint $(cron_quote "$folder") --store $(cron_quote "$store")"
     fi
     rewrite_cron_file "$folder" "$job"
 }
@@ -718,6 +721,15 @@ op_schedule() {
 # running, or ran git directly) is dropped whenever the file is rewritten.
 is_current_job() {
     local line=$1 time rest="" quoted="'([^']|'\\\\'')*'"
+    local prefix="${line%% root *} root "
+    # Check the executable and arguments in exactly the same way for guarded and older jobs.
+    if [[ $line == "${prefix}test ! -x $PROGRAM || "* ]]; then
+        line=$prefix${line#"${prefix}test ! -x $PROGRAM || "}
+    fi
+    local daily="*/15 * * * * root $PROGRAM --daily --auto-checkpoint "
+    if [[ $line == "$daily"* ]]; then
+        rest=${line#"$daily"}
+    fi
     for time in "0 * * * *" "30 12 * * *" "30 12 * * 1" "@reboot"; do
         if [[ $line == "$time root $PROGRAM --auto-checkpoint '"* ]]; then
             rest=${line#"$time root $PROGRAM --auto-checkpoint "}

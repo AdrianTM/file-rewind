@@ -11,10 +11,10 @@ Package: file-rewind
 Architecture: any
 Depends: xdg-utils | mx-viewer,
          git,
+         cron | cron-daemon,
          pkexec | policykit-1,
          ${misc:Depends},
          ${shlibs:Depends}
-Recommends: cron | cron-daemon
 Description: save folder checkpoints and recover earlier file versions
  File Rewind saves checkpoints manually or on a schedule. Browse changes
  and bring back an earlier version of one file or a whole folder.

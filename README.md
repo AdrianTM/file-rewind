@@ -31,6 +31,7 @@ Save folder checkpoints automatically and bring back earlier versions of your fi
 - CMake 3.16+
 - Ninja build system (recommended)
 - Git (for underlying functionality)
+- Cron (for automatic checkpoints)
 
 ### Building from Source
 
@@ -89,7 +90,10 @@ Each store is an ordinary Git repository whose work tree is the folder, so it ca
 ### Automatic checkpoints
 
 Scheduled checkpoints are cron entries (user crontab, or `/etc/cron.d/file-rewind` for system folders) that run
-`file-rewind --auto-checkpoint <folder>`, which saves a checkpoint only when something changed.
+`file-rewind --auto-checkpoint <folder>`, which saves a checkpoint only when something changed. Daily scheduling is selected by default when
+creating the first checkpoint. For this frequency cron checks every 15 minutes using `--daily`;
+File Rewind keeps a locked date record for each folder and store, and runs an overdue job once. Failed checkpoints are retried hourly.
+Personal jobs run as the user, and system jobs run as root.
 
 **Note**: If you need more advanced Git options, use Git directly or other Git GUI programs.
 

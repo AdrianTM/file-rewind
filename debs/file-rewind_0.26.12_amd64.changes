@@ -13,21 +13,23 @@ Description:
 Changes:
  file-rewind (0.26.12) mx; urgency=medium
  .
+   * Offer daily checkpoints for newly protected folders and catch up after
+     the computer has been off.
    * Rename the application, package and executable to File Rewind.
    * Install the manual page and place the 64x64 icon in the matching theme
      directory. Reference Debian's shared GPL-3 license text.
 Checksums-Sha1:
- a43e100c97128c1d726310f85c44d8a9ca8d75f8 746 file-rewind_0.26.12.dsc
- e95a9a3262c16a17f154925e70ae52a378df9847 123068 file-rewind_0.26.12.tar.xz
- e84c7f1b9b0621a1e00e914361d265b78d92b47e 11513 file-rewind_0.26.12_amd64.buildinfo
- e7beeb4421e4b68b05d807769c348c054c585e47 279552 file-rewind_0.26.12_amd64.deb
+ e58ec464e75ee098dce409056477085f4d584f26 746 file-rewind_0.26.12.dsc
+ 76928602bb2865d039ef9828dcee372281af5a81 125860 file-rewind_0.26.12.tar.xz
+ 356f28d132244264d92f20e516149f1800fa8863 11513 file-rewind_0.26.12_amd64.buildinfo
+ ac9b0e49a4317e7e9d21c3c2b62e41f6370ff194 284684 file-rewind_0.26.12_amd64.deb
 Checksums-Sha256:
- 9102ceba3cc361a26176952e3912ac8aa99b70243947a28a748774653724b4b4 746 file-rewind_0.26.12.dsc
- 968899b52da08de8a7a8a9718ac0f0b1b7d83a2c98e8f148bf26c6cbd159587d 123068 file-rewind_0.26.12.tar.xz
- 462afbb66faf2732aba9ad5eef182978059cbbb4289b1ee959cde9e657af2932 11513 file-rewind_0.26.12_amd64.buildinfo
- 0dcf4ebdbdbfdb2ea6a7e98a7eade8d4ef930a0d91150c14de289fc3cdcfa3b7 279552 file-rewind_0.26.12_amd64.deb
+ e25edb7ea719b6d0185913330e97c95dee3b7c4d05d5b2b1fc35992d28435d45 746 file-rewind_0.26.12.dsc
+ 621b02650ce898c0c4c10b951bbc55fcab21f578c87c153ead672ac468207943 125860 file-rewind_0.26.12.tar.xz
+ f6d1c9f8d7cfd1bba34a0c8e0d0e9e6d39f2f5c027259a750f0d0d7323a48e7a 11513 file-rewind_0.26.12_amd64.buildinfo
+ 3de16f2f0f0fc93592343709730c79d470e7872cf81dfaee5f6023bc80dbe393 284684 file-rewind_0.26.12_amd64.deb
 Files:
- 042c14dd509bee308d0aafdb76dae9bf 746 admin optional file-rewind_0.26.12.dsc
- 09e1a2fe4736f870ac1c98ce1f99340b 123068 admin optional file-rewind_0.26.12.tar.xz
- 7cdac367245829685bd8b28aa4b73a44 11513 admin optional file-rewind_0.26.12_amd64.buildinfo
- 14d37f58cd75850f7476396316d30981 279552 admin optional file-rewind_0.26.12_amd64.deb
+ 0124ce69ec97df1eca5258c1907d0fb0 746 admin optional file-rewind_0.26.12.dsc
+ fb8b83b9184dcda6ca2e5b0db94465ed 125860 admin optional file-rewind_0.26.12.tar.xz
+ 16869cfd8cd5cbbcc02275b10cadbf09 11513 admin optional file-rewind_0.26.12_amd64.buildinfo
+ 4721bb0e7af4d105713c17e8a547a7da 284684 admin optional file-rewind_0.26.12_amd64.deb

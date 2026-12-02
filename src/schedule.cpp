@@ -23,15 +23,24 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QFileInfo>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QDebug>
 #include <QProcessEnvironment>
 #include <QStringList>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "cmd.h"
+#include "git.h"
 
 namespace
 {
@@ -76,7 +85,7 @@ QString pattern(Schedule::Frequency frequency)
     case Schedule::Frequency::Hourly:
         return QStringLiteral("0 * * * *");
     case Schedule::Frequency::Daily:
-        return QStringLiteral("30 12 * * *");
+        return QStringLiteral("*/15 * * * *");
     case Schedule::Frequency::Weekly:
         return QStringLiteral("30 12 * * 1");
     case Schedule::Frequency::AtStartup:
@@ -92,6 +101,9 @@ Schedule::Frequency frequencyOf(const QString &line)
     const QStringList fields = line.simplified().split(' ');
     if (fields.isEmpty()) {
         return Schedule::Frequency::Off;
+    }
+    if (line.trimmed().startsWith(pattern(Schedule::Frequency::Daily) + ' ')) {
+        return Schedule::Frequency::Daily;
     }
     if (fields.first() == QLatin1String("@reboot")) {
         return Schedule::Frequency::AtStartup;
@@ -155,7 +167,7 @@ bool readLines(bool system, QStringList *lines, QString *error = nullptr, bool n
             return true;
         }
         if (result.failedToStart && !needCrontab) {
-            return true; // cron is optional: no personal schedule can run
+            return true; // No personal schedule can run without crontab.
         }
         cause = result.failedToStart ? QCoreApplication::translate("Schedule", "Is the “cron” package installed?")
                                      : result.errText();
@@ -234,7 +246,9 @@ bool Schedule::set(const QString &folder, const QString &store, bool system, Fre
             lines.removeLast();
         }
         if (frequency != Frequency::Off) {
-            lines << pattern(frequency) + ' ' + cronQuote(QCoreApplication::applicationFilePath()) + ' '
+            const QString program = cronQuote(QCoreApplication::applicationFilePath());
+            lines << pattern(frequency) + QStringLiteral(" test ! -x ") + program + QStringLiteral(" || ") + program
+                         + (frequency == Frequency::Daily ? QStringLiteral(" --daily ") : QStringLiteral(" "))
                          + jobCommand(folder) + QStringLiteral(" --store ") + cronQuote(store);
         }
         const QByteArray content = lines.isEmpty() ? QByteArray() : (lines.join('\n') + '\n').toUtf8();
@@ -261,4 +275,128 @@ bool Schedule::set(const QString &folder, const QString &store, bool system, Fre
         }
     }
     return true;
+}
+
+namespace
+{
+int openPrivateDirectory(int parent, const QByteArray &name)
+{
+    if (::mkdirat(parent, name.constData(), 0700) < 0 && errno != EEXIST) {
+        return -1;
+    }
+    const int fd = ::openat(parent, name.constData(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && st.st_uid == ::getuid() && (st.st_mode & 07777) == 0700) {
+        return fd;
+    }
+    ::close(fd);
+    return -1;
+}
+
+bool openDailyStamp(QFile &stamp, const QString &folder, const QString &store)
+{
+    const QFileInfo root(Cmd::isRoot() ? Git::systemStoreRoot() : Git::userStoreRoot());
+    const QString parent = root.absolutePath();
+    if (Cmd::isRoot() ? !Git::isTrustedPath(parent, 0) : !QDir().mkpath(parent)) {
+        return false;
+    }
+    const int parentFd = ::open(QFile::encodeName(parent).constData(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (parentFd < 0) {
+        return false;
+    }
+    const int rootFd = openPrivateDirectory(parentFd, QFile::encodeName(root.fileName()));
+    ::close(parentFd);
+    if (rootFd < 0) {
+        return false;
+    }
+    const int dailyFd = openPrivateDirectory(rootFd, "daily");
+    ::close(rootFd);
+    if (dailyFd < 0) {
+        return false;
+    }
+    const QByteArray id = QCryptographicHash::hash(folder.toUtf8() + '\0' + store.toUtf8(),
+                                                   QCryptographicHash::Sha256).toHex();
+    const int fd = ::openat(dailyFd, id.constData(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    ::close(dailyFd);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::getuid() && st.st_nlink == 1
+        && (st.st_mode & 07777) == 0600 && stamp.open(fd, QIODevice::ReadWrite, QFileDevice::AutoCloseHandle)) {
+        return true;
+    }
+    ::close(fd);
+    return false;
+}
+} // namespace
+
+int Schedule::runCheckpoint(const QString &folder, const QString &store, bool daily)
+{
+    QFile stamp;
+    QByteArray lastSuccess;
+    QDateTime lastFailure;
+    if (daily) {
+        if (!QDir::isAbsolutePath(folder) || !QDir::isAbsolutePath(store)) {
+            qWarning("--daily requires an absolute --auto-checkpoint folder and --store.");
+            return 1;
+        }
+        if (!openDailyStamp(stamp, folder, store)) {
+            qWarning().noquote() << "Could not open the private daily checkpoint record for" << folder;
+            return 1;
+        }
+        if (::flock(stamp.handle(), LOCK_EX | LOCK_NB) < 0) {
+            if (errno == EWOULDBLOCK) {
+                return 0; // A check of this same folder and store is already in progress.
+            }
+            qWarning("Could not lock the daily checkpoint record: %s", std::strerror(errno));
+            return 1;
+        }
+        // First line: date last completed. Second line, when present: last failed attempt with UTC offset.
+        const auto lines = stamp.read(128).split('\n');
+        if (stamp.error() != QFileDevice::NoError) {
+            qWarning().noquote() << "Could not read the daily checkpoint record:" << stamp.errorString();
+            return 1;
+        }
+        lastSuccess = lines.value(0);
+        lastFailure = QDateTime::fromString(QString::fromLatin1(lines.value(1)), Qt::ISODate);
+        const QDateTime now = QDateTime::currentDateTime();
+        const qint64 elapsed = lastFailure.secsTo(now);
+        if (lastSuccess == now.date().toString(QStringLiteral("yyyyMMdd")).toLatin1()
+            || (lastFailure.date() == now.date() && elapsed >= 0 && elapsed < 3600)) {
+            return 0;
+        }
+    }
+
+    QString message;
+    bool incomplete = false;
+    const auto result = Git::autoCheckpoint(folder, store, &message, &incomplete);
+    const QDateTime finished = QDateTime::currentDateTime();
+    const bool failed = result == Git::Result::Failed;
+    if (!message.isEmpty() && (!daily || !failed || lastFailure.date() != finished.date())) {
+        qWarning().noquote() << message; // cron mails the first failure of the day
+    }
+    if (daily) {
+        const QByteArray record = failed
+            ? lastSuccess + '\n' + finished.toOffsetFromUtc(finished.offsetFromUtc()).toString(Qt::ISODate).toLatin1() + '\n'
+            : finished.date().toString(QStringLiteral("yyyyMMdd")).toLatin1() + '\n';
+        if (!stamp.seek(0) || stamp.write(record) != record.size() || !stamp.flush() || !stamp.resize(record.size())) {
+            qWarning().noquote() << "Could not update the daily checkpoint record:" << stamp.errorString();
+            return 1;
+        }
+    }
+    switch (result) {
+    case Git::Result::Failed:
+        return 1;
+    case Git::Result::Partial:
+        return 2;
+    case Git::Result::NothingToSave:
+        return incomplete ? 3 : 0;
+    case Git::Result::Created:
+        return 0;
+    }
+    Q_UNREACHABLE();
 }

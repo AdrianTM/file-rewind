@@ -3,14 +3,14 @@ Source: file-rewind
 Architecture: source
 Version: 0.26.12
 Checksums-Md5:
- 042c14dd509bee308d0aafdb76dae9bf 746 file-rewind_0.26.12.dsc
+ 0124ce69ec97df1eca5258c1907d0fb0 746 file-rewind_0.26.12.dsc
 Checksums-Sha1:
- a43e100c97128c1d726310f85c44d8a9ca8d75f8 746 file-rewind_0.26.12.dsc
+ e58ec464e75ee098dce409056477085f4d584f26 746 file-rewind_0.26.12.dsc
 Checksums-Sha256:
- 9102ceba3cc361a26176952e3912ac8aa99b70243947a28a748774653724b4b4 746 file-rewind_0.26.12.dsc
+ e25edb7ea719b6d0185913330e97c95dee3b7c4d05d5b2b1fc35992d28435d45 746 file-rewind_0.26.12.dsc
 Build-Origin: Debian
 Build-Architecture: amd64
-Build-Date: Tue, 01 Dec 2026 22:12:40 -0500
+Build-Date: Tue, 01 Dec 2026 22:45:25 -0500
 Build-Tainted-By:
  usr-local-has-programs
 Installed-Build-Depends:

@@ -87,6 +87,7 @@ private:
     QListWidget *listRecent {};
     QLabel *labelUnprotectedTitle {};
     QLabel *labelFolderStats {};
+    QCheckBox *checkDaily {};
     QPushButton *pushFirstCheckpoint {};
     QLabel *statusDot {};
     QLabel *statusText {};

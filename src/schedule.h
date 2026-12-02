@@ -31,6 +31,9 @@ namespace Schedule
 {
 enum class Frequency { Off, Hourly, Daily, Weekly, AtStartup };
 
+// Run a scheduled checkpoint. Daily jobs share a locked date record for each folder and store.
+int runCheckpoint(const QString &folder, const QString &store, bool daily);
+
 [[nodiscard]] Frequency current(const QString &folder, bool system);
 void setSystemCronFileForTesting(const QString &path); // empty: the real one
 void setUserCrontabForTesting(const QString &program); // absolute test executable; empty: crontab

@@ -409,6 +409,10 @@ QWidget *MainWindow::buildUnprotectedPage()
     labelFolderStats->setWordWrap(true);
     layout->addWidget(labelFolderStats);
 
+    checkDaily = new QCheckBox(tr("Save a checkpoint every day"), box);
+    checkDaily->setChecked(true);
+    layout->addWidget(checkDaily, 0, Qt::AlignHCenter);
+
     pushFirstCheckpoint = primaryButton(tr("Create the first checkpoint"), box);
     connect(pushFirstCheckpoint, &QPushButton::clicked, this, &MainWindow::createFirstCheckpoint);
     auto *row = new QHBoxLayout;
@@ -638,6 +642,7 @@ bool MainWindow::openFolder(const QString &path, FolderSource source)
     const QString previousFolder = git.folder();
     git.setFolder(folder);
     if (git.folder() != previousFolder) {
+        checkDaily->setChecked(true);
         shownKey.clear(); // ticks and the current file belong to the folder that was on screen
     }
     settings.setValue(QStringLiteral("lastFolder"), git.folder());
@@ -1267,24 +1272,35 @@ void MainWindow::createFirstCheckpoint()
     }
     setBusy(true);
     const auto result = git.createCheckpoint(tr("First checkpoint"));
-    setBusy(false);
     if (result == Git::Result::Failed) {
+        setBusy(false);
         showFailure(tr("The checkpoint could not be created."));
         return;
     }
-    const CheckpointReport report {git.lastError(), git.lastWarning()}; // before anything else runs
-    refresh();
+    CheckpointReport report {git.lastError(), git.lastWarning()};
+    QString summary = tr("<b>“%1” is now protected.</b>").arg(htmlEscape(folderName->text()));
     if (result == Git::Result::Partial) {
-        showCheckpointNotice(NotificationBar::Type::Warning,
-                             tr("<b>“%1” is protected, but not everything could be saved:</b>")
-                                 .arg(htmlEscape(folderName->text())),
-                             report);
-        return;
+        summary = tr("<b>“%1” is protected, but not everything could be saved.</b>").arg(htmlEscape(folderName->text()));
     }
-    notification->showMessage(NotificationBar::Type::Success,
-                              tr("<b>“%1” is now protected.</b> Create a checkpoint whenever you want to keep the "
-                                 "current state, or turn on automatic checkpoints at the bottom of the window.")
-                                  .arg(htmlEscape(folderName->text())));
+    bool scheduleFailed = false;
+    if (checkDaily->isChecked() && (result == Git::Result::Created || result == Git::Result::Partial)) {
+        QString cause;
+        if (Schedule::set(git.folder(), git.gitDir(), systemFolder(), Schedule::Frequency::Daily, &cause)) {
+            summary += ' ' + tr("Daily checkpoints are on.");
+        } else {
+            scheduleFailed = true;
+            summary += ' ' + tr("Daily checkpoints could not be turned on.");
+            if (!report.warning.isEmpty()) {
+                report.warning += '\n';
+            }
+            report.warning += cause;
+        }
+    }
+    setBusy(false);
+    refresh();
+    showCheckpointNotice(result == Git::Result::Partial || scheduleFailed ? NotificationBar::Type::Warning
+                                                                          : NotificationBar::Type::Success,
+                         summary, report);
 }
 
 // A checkpoint's result with what it left out: the first lines in the notification, everything
@@ -2047,6 +2063,9 @@ void MainWindow::scheduleChanged(int index)
     comboSchedule->setCurrentIndex(index); // a refresh may have run while the list was open
     if (frequency == Schedule::Frequency::Off) {
         notification->showMessage(NotificationBar::Type::Info, tr("Automatic checkpoints are turned off."));
+    } else if (frequency == Schedule::Frequency::Daily) {
+        notification->showMessage(NotificationBar::Type::Success,
+                                  tr("Daily checkpoints are on. A missed day is caught up when the computer is on again."));
     } else {
         notification->showMessage(
             NotificationBar::Type::Success,
