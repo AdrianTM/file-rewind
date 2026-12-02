@@ -1,0 +1,7 @@
+post_install() {
+    /usr/lib/file-rewind/helper clean-schedules
+}
+
+post_upgrade() {
+    post_install
+}

@@ -5,6 +5,7 @@ file-rewind (0.26.12) mx; urgency=medium
   * Rename the application, package and executable to File Rewind.
   * Install the manual page and place the 64x64 icon in the matching theme
     directory. Reference Debian's shared GPL-3 license text.
+  * Add an Arch Linux package build for the Open Build Service.
 
  -- Adrian <adrian@mxlinux.org>  Tue, 01 Dec 2026 12:11:39 -0500
 

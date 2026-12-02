@@ -70,6 +70,18 @@ To stage the complete installation in an empty directory, run
 debuild -us -uc
 ```
 
+#### Arch Linux Package Build
+
+OBS builds the x86_64 Arch package from the release source archive in `debs/`.
+To build it locally on Arch, run these commands from the checkout:
+
+```bash
+cd arch
+SRCDEST="$(realpath ../debs)" makepkg -s
+```
+
+For automatic checkpoints, enable and start `cronie.service`.
+
 ### Package Installation
 
 On MX Linux and compatible Debian-based systems:
