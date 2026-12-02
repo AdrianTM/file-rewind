@@ -177,6 +177,7 @@ private:
     [[nodiscard]] QString describeChanges(const QList<FileChange> &changes) const;
     void addRecentFolder(const QString &path);
     void showFailure(const QString &what);
+    void showRestoreFailure(const QString &what);
     void setBusy(bool on, bool blockWindow = true);
 };
 

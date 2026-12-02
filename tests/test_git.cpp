@@ -17,6 +17,7 @@
 #include <QTreeWidget>
 #include <QtTest>
 
+#include <algorithm>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -432,6 +433,56 @@ private slots:
         QVERIFY(window.checkpointList.isEmpty());
         QVERIFY(window.git.folder().isEmpty());
         QCOMPARE(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "show", "HEAD:notes"}), QByteArray("new"));
+    }
+
+    void restoreFailureKeepsOriginalDiagnostic_data()
+    {
+        QTest::addColumn<bool>("cancelled");
+        QTest::newRow("password dismissed") << true;
+        QTest::newRow("lock failed") << false;
+    }
+
+    void restoreFailureKeepsOriginalDiagnostic()
+    {
+        QFETCH(bool, cancelled);
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QTemporaryDir dir, helperRoot;
+        if (!useHelper(helperRoot)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.filePath("notes"), "old");
+        QCOMPARE(Git(dir.path()).createCheckpoint("base"), Git::Result::Created);
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", dir.path()});
+        MainWindow window(parser);
+        const Checkpoint target = window.checkpointList.first();
+        const QString helper = helperRoot.filePath("refuse");
+        writeFile(helper, QByteArray("echo \"$1\" >> \"$0.calls\"\necho 'helper refused' >&2\nexit ")
+                              + (cancelled ? "126\n" : "3\n"));
+        Cmd::setHelperForTesting(helper);
+        QStringList details;
+        QTimer dismiss;
+        connect(&dismiss, &QTimer::timeout, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                details << box->detailedText();
+                box->accept();
+            }
+        });
+        dismiss.start(10);
+        window.runRestoreFiles(target, {"notes"});
+        if (cancelled) {
+            QCOMPARE(readFile(helper + ".calls"), QByteArray("lock\n"));
+            QVERIFY(details.isEmpty());
+            const auto labels = window.notification->findChildren<QLabel *>();
+            QVERIFY(std::any_of(labels.cbegin(), labels.cend(), [](const QLabel *label) {
+                return label->text().contains("administrator password is needed");
+            }));
+        } else {
+            QCOMPARE(readFile(helper + ".calls"), QByteArray("lock\nfolder-state\n"));
+            QCOMPARE(details.size(), 1);
+            QVERIFY(details.first().contains("busy with this folder"));
+        }
     }
 
     void compareActivationMatchesButton()

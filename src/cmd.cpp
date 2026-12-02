@@ -52,13 +52,14 @@ void Cmd::setHelperForTesting(const QString &path)
 
 CmdResult Cmd::runHelper(const QStringList &args, const QByteArray &input)
 {
+    CmdResult result;
     if (!testHelper.isEmpty()) {
-        return run(QStringLiteral("/bin/bash"), QStringList {testHelper} + args, input);
-    }
-    if (isRoot()) {
+        result = run(QStringLiteral("/bin/bash"), QStringList {testHelper} + args, input);
+    } else if (isRoot()) {
         return run(helperPath(), args, input);
+    } else {
+        result = run(pkexec, QStringList {helperPath()} + args, input);
     }
-    CmdResult result = run(pkexec, QStringList {helperPath()} + args, input);
     // pkexec: 126 = dialog dismissed, 127 = not authorized
     result.authCancelled = result.exitCode == 126 || result.exitCode == 127;
     return result;

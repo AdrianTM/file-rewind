@@ -1239,6 +1239,15 @@ void MainWindow::showFailure(const QString &what)
     box.exec();
 }
 
+void MainWindow::showRestoreFailure(const QString &what)
+{
+    const bool cancelled = git.lastAuthCancelled();
+    showFailure(what); // refresh reads Git again and can replace the original diagnostic
+    if (!cancelled) {
+        refresh();
+    }
+}
+
 bool MainWindow::confirmLargeFolder()
 {
     if (!validFolderChoice(git.folder())) {
@@ -1499,12 +1508,12 @@ void MainWindow::restoreWholeFolder()
     const QString warning = git.lastWarning(); // before anything else runs
     setBusy(false);
     shownKey.clear();
-    timeline->setCurrentRow(0);
-    refresh();
     if (!ok) {
-        showFailure(tr("The folder could not be restored."));
+        showRestoreFailure(tr("The folder could not be restored."));
         return;
     }
+    timeline->setCurrentRow(0);
+    refresh();
     notification->showMessage(warning.isEmpty() ? NotificationBar::Type::Success : NotificationBar::Type::Warning,
                               tr("<b>Restored “%1”.</b> The files you had before were saved as a checkpoint.")
                                       .arg(htmlEscape(Git::displayLabel(target)))
@@ -1516,10 +1525,10 @@ void MainWindow::restoreWholeFolder()
                                           const bool undone = git.restoreFolder(checkpoint);
                                           const QString undoWarning = git.lastWarning();
                                           setBusy(false);
-                                          refresh();
                                           if (!undone) {
-                                              showFailure(tr("The restore could not be undone."));
+                                              showRestoreFailure(tr("The restore could not be undone."));
                                           } else {
+                                              refresh();
                                               notification->showMessage(undoWarning.isEmpty() ? NotificationBar::Type::Success
                                                                                               : NotificationBar::Type::Warning,
                                                                         tr("The restore was undone.")
@@ -1581,11 +1590,11 @@ void MainWindow::runRestoreFiles(const Checkpoint &target, const QStringList &fi
     const QString warning = git.lastWarning(); // before anything else runs
     setBusy(false);
     shownKey.clear();
-    refresh();
     if (!ok) {
-        showFailure(tr("The files could not be restored."));
+        showRestoreFailure(tr("The files could not be restored."));
         return;
     }
+    refresh();
     notification->showMessage(
         warning.isEmpty() ? NotificationBar::Type::Success : NotificationBar::Type::Warning,
         tr("<b>Restored %n file(s)</b> from “%1”.", nullptr, int(files.size())).arg(htmlEscape(Git::displayLabel(target)))
@@ -1597,10 +1606,10 @@ void MainWindow::runRestoreFiles(const Checkpoint &target, const QStringList &fi
                     const bool undone = git.restoreFiles(checkpoint, changed);
                     const QString undoWarning = git.lastWarning();
                     setBusy(false);
-                    refresh();
                     if (!undone) {
-                        showFailure(tr("The restore could not be undone."));
+                        showRestoreFailure(tr("The restore could not be undone."));
                     } else {
+                        refresh();
                         notification->showMessage(undoWarning.isEmpty() ? NotificationBar::Type::Success
                                                                         : NotificationBar::Type::Warning,
                                                   tr("The restore was undone.") + restoreWarning(undoWarning));
