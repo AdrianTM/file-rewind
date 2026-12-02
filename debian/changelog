@@ -1,3 +1,13 @@
+file-rewind (0.26.12.1) mx; urgency=medium
+
+  * Right-click a file in the Now view to exclude it from future checkpoints
+    while keeping the file on disk and its earlier versions in checkpoints.
+  * See which previously saved files the next checkpoint of the whole folder
+    will exclude.
+  * Click Undo in the message after excluding a file to include it again.
+
+ -- Adrian <adrian@mxlinux.org>  Wed, 02 Dec 2026 14:36:45 -0500
+
 file-rewind (0.26.12) mx; urgency=medium
 
   * Offer daily checkpoints for newly protected folders and catch up after

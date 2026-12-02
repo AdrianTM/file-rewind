@@ -2,7 +2,7 @@
 
 # OBS extracts this recipe, the install script and the release tarball from Git.
 pkgname=file-rewind
-pkgver=0.26.12
+pkgver=0.26.12.1
 pkgrel=1
 pkgdesc="Save folder checkpoints and recover earlier file versions"
 arch=('x86_64')
