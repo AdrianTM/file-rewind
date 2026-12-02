@@ -79,7 +79,7 @@ struct FileVersion {
 //   ~/.local/share/restore-gui/<name>-<hash>.git   (folders the user can write)
 //   /var/lib/restore-gui/<name>-<hash>.git         (system folders, run through pkexec)
 // Folders that already contain a .git directory (made by older versions of
-// this program) keep using it.
+// this program, or a Git project) use that repository and its current branch.
 class TestGit;
 
 class Git

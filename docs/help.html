@@ -6,100 +6,288 @@
 <style>
   body { font-family: sans-serif; max-width: 46em; margin: 2em auto; padding: 0 1em; line-height: 1.5; }
   h1 { font-size: 1.6em; }
-  h2 { font-size: 1.2em; margin-top: 1.8em; }
+  h2 { font-size: 1.25em; margin-top: 2em; border-bottom: 1px solid #ccc; padding-bottom: 0.2em; }
+  h3 { font-size: 1.05em; margin-top: 1.4em; margin-bottom: 0.3em; }
   .tip { background: #eef5fd; border-left: 4px solid #3584e4; padding: 0.6em 1em; }
   .warn { background: #fdf5e6; border-left: 4px solid #e5a50a; padding: 0.6em 1em; }
+  .contents { columns: 2; padding-left: 1.2em; }
+  .contents li { break-inside: avoid; }
+  kbd { border: 1px solid #aaa; border-radius: 3px; padding: 0 0.3em; font-size: 0.9em; }
+  table { border-collapse: collapse; margin: 0.6em 0; }
+  td, th { text-align: left; vertical-align: top; padding: 0.3em 0.8em 0.3em 0; }
+  th { font-weight: bold; }
+  @media (max-width: 34em) { .contents { columns: 1; } }
   @media (prefers-color-scheme: dark) {
     body { background: #222; color: #ddd; }
+    a { color: #8ab4f8; }
+    h2 { border-bottom-color: #555; }
     .tip { background: #1f2c3d; }
     .warn { background: #3a3020; }
+    kbd { border-color: #777; }
   }
 </style>
 </head>
 <body>
 <h1>Restore GUI</h1>
-<p>Restore GUI keeps <b>checkpoints</b> of a folder. A checkpoint is a saved copy of all the
-files in the folder at a moment in time. Later you can see what changed since then, and bring
-back earlier versions of your files, including files you deleted.</p>
+<p>Restore GUI lets you go back in time with the files in a folder. Every so often it takes a
+<b>checkpoint</b>: a saved copy of every file in the folder as it is at that moment. If you later
+delete a file by mistake, save over a good version, or make changes you regret, you can bring back
+the file, or the whole folder, exactly as it was at any checkpoint.</p>
+<p>Taking a checkpoint never changes your files. Bringing files back is always safe too: what you
+had just before is saved first, so you can change your mind.</p>
+<p class="warn"><b>Restore GUI is not a backup.</b> Checkpoints are kept on the same disk as your
+files. They protect you from mistakes, but if the disk breaks or the computer is lost, the
+checkpoints are lost too. Keep a copy of important files on another drive as well.</p>
 
-<h2>Getting started</h2>
+<h2 id="contents">Contents</h2>
+<ul class="contents">
+  <li><a href="#start">Getting started</a></li>
+  <li><a href="#window">The main window</a></li>
+  <li><a href="#create">Creating checkpoints</a></li>
+  <li><a href="#automatic">Automatic checkpoints</a></li>
+  <li><a href="#howto">How do I…?</a></li>
+  <li><a href="#words">What the words in the list mean</a></li>
+  <li><a href="#messages">Messages you may see</a></li>
+  <li><a href="#reminders">Reminders</a></li>
+  <li><a href="#filemanager">From the file manager</a></li>
+  <li><a href="#notsaved">What is not saved</a></li>
+  <li><a href="#moving">Moving folders and USB drives</a></li>
+  <li><a href="#space">Disk space and deleting checkpoints</a></li>
+  <li><a href="#keys">Keyboard shortcuts</a></li>
+  <li><a href="#experts">For experienced users</a></li>
+</ul>
+
+<h2 id="start">Getting started</h2>
 <ol>
   <li>Click <b>Choose a folder…</b> and pick the folder you want to protect, for example
-      <i>Documents</i>.</li>
-  <li>Click <b>Create the first checkpoint</b>.</li>
-  <li>Work on your files as usual. When you reach a good moment (before a big change, or at the
-      end of the day), click <b>Create checkpoint…</b> and give it a name you will recognise,
-      such as “Before rewriting chapter 3”.</li>
+      <i>Documents</i> or <i>Pictures</i>. Everything inside it, including the folders inside it,
+      is protected.</li>
+  <li>Click <b>Create the first checkpoint</b>. For a big folder this can take a few minutes, and
+      it needs about as much free disk space as the folder itself (Restore GUI warns you first if
+      the folder is large). Later checkpoints are much quicker and only use space for what
+      changed.</li>
+  <li>At the bottom of the window, set <b>Automatic checkpoints</b> to <i>Every day</i> or
+      <i>Every hour</i>, so you don't have to remember. See
+      <a href="#automatic">Automatic checkpoints</a>.</li>
+  <li>Work on your files as usual. Before a big change, click <b>Create checkpoint…</b> as
+      well.</li>
 </ol>
-<p class="tip">Tip: set <b>Automatic checkpoints</b> at the bottom of the window to every hour,
-day or week. A checkpoint is only made when something changed, so this does not waste space.</p>
+<p>You can protect as many folders as you like. Use <b>Change folder</b> at the top of the window to
+switch between them.</p>
+<p class="tip">Some folders, such as the system settings in <code>/etc</code>, belong to the
+administrator. For those, Restore GUI asks for the administrator password whenever it needs to look
+at or change the folder. The filesystem root (<code>/</code>) and system areas like
+<code>/proc</code>, <code>/sys</code>, <code>/dev</code>, <code>/run</code> and <code>/tmp</code>
+can't be protected.</p>
 
-<h2>Seeing what changed</h2>
-<p>The <b>History</b> list on the left shows your checkpoints, newest at the top.</p>
+<h2 id="window">The main window</h2>
 <ul>
-  <li><b>Now</b> shows the changes you made since the last checkpoint.</li>
-  <li>Click an older checkpoint to see which files are different now compared with then:
-      <i>Changed</i>, <i>New since then</i> or <i>Deleted since then</i>.</li>
-  <li>Select a changed text file and click <b>Compare…</b> to see the lines that are different.</li>
-  <li>Click <b>Open checkpoint version</b> to look at a file as it was, without changing anything.
-      Right-click a file to save that old version under a new name instead.</li>
+  <li><b>At the top</b>: the name of the folder you are looking at, <b>Change folder</b> to pick
+      another one, and the <b>⋮</b> button with more options (reminders, refreshing, deleting
+      checkpoints).</li>
+  <li><b>History</b>, on the left: your checkpoints, newest at the top, grouped by
+      <i>Today</i>, <i>Yesterday</i>, and so on. The first line, <b>Now</b>, stands for your files
+      as they are at this moment.</li>
+  <li><b>The list of files</b>, on the right: what is different between the line you selected in
+      History and your files now. Below it are the buttons for comparing and restoring.</li>
+  <li><b>At the bottom</b>: the automatic checkpoint setting, Help, and Close.</li>
 </ul>
+<p>When something finishes or goes wrong, a coloured message appears at the top of the window. After
+a restore, it has an <b>Undo</b> button.</p>
 
-<h2>Getting files back</h2>
+<h2 id="create">Creating checkpoints</h2>
+<p>Click <b>Create checkpoint…</b> (or press <kbd>Ctrl</kbd>+<kbd>S</kbd>) and give it a name that
+will mean something to you later, such as “Before rewriting chapter 3” or “Tax return finished”.
+The name is optional; checkpoints always show the date and time.</p>
+<p>A checkpoint is only made when something changed since the last one. If nothing changed, you are
+told so and nothing is added.</p>
+<p>To save only some of your changes: select <b>Now</b>, tick the files you want to save, then click
+<b>Create checkpoint…</b> and tick <b>Only save the checked files</b>.</p>
+
+<h2 id="automatic">Automatic checkpoints</h2>
+<p>Choose how often Restore GUI should take a checkpoint on its own, using <b>Automatic
+checkpoints</b> at the bottom of the window:</p>
+<table>
+  <tr><th>Every hour</th><td>at the start of every hour</td></tr>
+  <tr><th>Every day</th><td>every day at 12:30</td></tr>
+  <tr><th>Every week</th><td>every Monday at 12:30</td></tr>
+  <tr><th>When the computer starts</th><td>each time the computer is switched on</td></tr>
+</table>
+<p>As with checkpoints you make yourself, one is only made when something changed, so this does not
+waste space. The computer must be on at that time; if it is off, that checkpoint is skipped and the
+next one happens as usual. You don't need to keep Restore GUI open.</p>
+<p>Automatic checkpoints are marked <i>automatic</i> in History. If they crowd the list, untick
+<b>Show automatic checkpoints</b> under History to see only the ones you made yourself. Hidden
+checkpoints are still kept.</p>
+
+<h2 id="howto">How do I…?</h2>
+
+<h3>…get back a file I deleted or changed by mistake?</h3>
+<ol>
+  <li>In History, select a checkpoint from before the mistake.</li>
+  <li>Find the file in the list. A deleted file shows as <i>Deleted since then</i>; a changed one
+      as <i>Changed since then</i>.</li>
+  <li>Tick the box next to it (you can tick several) and click <b>Restore checked files</b>.</li>
+</ol>
+<p>If you are not sure which checkpoint has the version you want, use
+<a href="#find">Find a file</a> instead: it shows every version of one file.</p>
+
+<h3>…throw away the changes I made since the last checkpoint?</h3>
+<p>Select <b>Now</b>. The list shows what you changed since the last checkpoint. Tick the files and
+click <b>Restore checked files</b> to put just those back, or click <b>Restore whole folder…</b> to
+put everything back as it was at the last checkpoint.</p>
+
+<h3>…put the whole folder back as it was on a certain day?</h3>
+<p>Select that checkpoint in History and click <b>Restore whole folder…</b>. Restore GUI shows what
+will happen and asks you to confirm. Afterwards the folder is exactly as it was then: changed files
+get their old content back, deleted files return, and files that did not exist yet are removed
+(they are kept in the checkpoint that is saved just before, so you can still get them back).</p>
+
+<h3 id="find">…find a file when I don't know when it changed?</h3>
+<p>Click <b>Find a file…</b> under History (or press <kbd>Ctrl</kbd>+<kbd>F</kbd>) and type part of
+its name. Every file that was ever in a checkpoint is found, including files that were deleted since.
+Choose one and click <b>Show versions…</b>.</p>
+<p>The versions window lists each checkpoint in which that file was different. Select a line, then
+<b>Open this version</b> to look at it, <b>Save as…</b> to keep a copy under another name,
+<b>Compare with now…</b> to see what is different, or <b>Restore this version</b>.</p>
+<p>You can also right-click a file in the list of changes and choose <b>Show all versions of this
+file…</b>.</p>
+
+<h3>…look at an old version without changing anything?</h3>
+<p>Select the file in the list and click <b>Open checkpoint version</b>. A read-only copy opens in
+the usual program for that kind of file; your current file is not touched. To keep the old version
+next to the current one, right-click the file and choose <b>Save checkpoint version as…</b>.</p>
+<p>For a changed text file, <b>Compare…</b> shows the lines that are different: lines marked − are
+only in the checkpoint, lines marked + are only in the file as it is now.</p>
+
+<h3>…undo a restore?</h3>
+<p>Right after a restore, click <b>Undo</b> in the message at the top of the window. If the message
+is gone, look in History: just before every restore, your files are saved in a checkpoint marked
+<i>saved before a restore</i>. Select it and restore from it like any other checkpoint.</p>
+
+<h3>…get back a folder that was deleted?</h3>
+<p>Checkpoints are kept outside the folder, so they survive when the folder is deleted. Click
+<b>Change folder</b>; the folder is listed with <i>(missing)</i> after its name. Choose it, select a
+checkpoint and click <b>Restore whole folder…</b>.</p>
+
+<h2 id="words">What the words in the list mean</h2>
+<p>When you select <b>Now</b>, the list compares your files with the last checkpoint. When you
+select an older checkpoint, it compares your files now with that checkpoint, which is why the words
+end in “since then”.</p>
+<table>
+  <tr><th>Changed</th><td>The file is in both, but its content is different.</td></tr>
+  <tr><th>New</th><td>The file exists now, but did not exist at the checkpoint. Restoring the whole
+      folder removes it.</td></tr>
+  <tr><th>Deleted</th><td>The file was there at the checkpoint, but is gone now. Restoring brings it
+      back.</td></tr>
+  <tr><th>Permissions changed</th><td>The content is the same, but who may read or change the file
+      is different.</td></tr>
+</table>
+<p>In History, checkpoints are marked by how they were made: no mark for the ones you made
+yourself, <i>automatic</i>, <i>saved before a restore</i>, and <i>restore</i> for the state right
+after a restore.</p>
+
+<h2 id="messages">Messages you may see</h2>
+
+<h3>“Not everything could be saved”</h3>
+<p>A checkpoint was made, but some files are missing from it. Click <b>Show all</b> to see which
+ones and why. The usual reasons are:</p>
 <ul>
-  <li>To bring back <b>some files</b>: select a checkpoint, tick the boxes next to the files and
-      click <b>Restore checked files</b>.</li>
-  <li>To put the <b>whole folder</b> back the way it was: select a checkpoint and click
-      <b>Restore whole folder…</b>. Files that did not exist then are removed, deleted files
-      come back and changed files return to their old version.</li>
+  <li><b>Files you are not allowed to read</b>, for example files that belong to another user or to
+      the administrator. Restore GUI can only save what you can open.</li>
+  <li><b>Separate Git projects</b>: a folder inside that has its own hidden <code>.git</code> folder,
+      as programmers' projects do. Those projects keep their own history, so Restore GUI leaves them
+      alone and does not restore into them.</li>
+  <li><b>Folders that could not be opened</b>.</li>
 </ul>
-<p class="tip">Nothing is lost when you restore. Your files as they were just before are saved as
-a checkpoint first (“Before restoring…”), and the green message has an <b>Undo</b> button.</p>
+<p>Everything else was saved normally. If the missing files matter, fix their permissions or keep
+them somewhere else. Automatic checkpoints keep reporting this until it is solved.</p>
 
-<h2>Finding one file</h2>
-<p>Click <b>Find a file…</b> (or press Ctrl+F) and type part of its name. Every file that was ever
-saved in a checkpoint is found, including files that were deleted since. Choose one and click
-<b>Show versions…</b>.</p>
-<p>The versions window lists every checkpoint in which that file was different. Select a line to
-open that version, save it under another name, compare it with the file as it is now, or click
-<b>Restore this version</b>. You can also open it by right-clicking a file in the list of changes
-and choosing <b>Show all versions of this file…</b>.</p>
-<p class="tip">From the file manager: right-click a file or folder and choose <b>Earlier versions
-(Restore GUI)</b> (in Thunar it is under <b>Send To</b>). For a file, its versions open directly.</p>
+<h3>“Something went wrong”</h3>
+<p>The action did not happen, and nothing was lost. <b>Show Details</b> has the technical
+explanation, which is useful if you ask someone for help.</p>
 
-<h2>Reminders</h2>
-<p>When you log in, Restore GUI checks your protected folders. If a folder has unsaved changes
-and its last checkpoint is at least a week old, a notification offers to <b>Save checkpoint now</b> (one click,
-without opening the program) or to open Restore GUI. You get at most one reminder a day. To turn
-reminders off, click the <b>⋮</b> button and untick <b>Remind me about unsaved changes</b>.</p>
+<h3>The administrator password is asked</h3>
+<p>The folder belongs to the administrator (see <a href="#start">Getting started</a>). If you cancel,
+nothing is changed. For such folders, the window does not refresh on its own; click
+<b>⋮</b> → <b>Refresh</b> or press <kbd>F5</kbd>.</p>
 
-<h2>Too many automatic checkpoints?</h2>
-<p>Untick <b>Show automatic checkpoints</b> under the history to see only the checkpoints you
-made yourself. Automatic checkpoints are kept; they are just hidden.</p>
+<h3>“Some folders could not be checked”</h3>
+<p>Restore GUI could not look inside some folders, so changes in them are not shown. The rest of the
+list is correct.</p>
 
-<h2>If the folder was deleted</h2>
-<p>Checkpoints are kept outside the folder, so they survive if the folder is deleted. Open the
-folder from <b>Change folder</b>; Restore GUI will say it no longer exists. Select a checkpoint and
-click <b>Restore whole folder…</b> to bring it back.</p>
+<h2 id="reminders">Reminders</h2>
+<p>When you log in, Restore GUI checks your protected folders. If a folder has changes that are not
+in a checkpoint and its last checkpoint is at least a week old, a notification offers to <b>Save
+checkpoint now</b> (in one click, without opening the program) or to open Restore GUI. You get at
+most one reminder a day.</p>
+<p>To turn reminders off, click <b>⋮</b> and untick <b>Remind me about unsaved changes</b>.
+Automatic checkpoints make reminders mostly unnecessary.</p>
 
-<h2>Where checkpoints are kept</h2>
-<p>Checkpoints of your own folders are kept in <code>~/.local/share/restore-gui</code>. System
-folders (ones you can't change without the administrator password) are kept in
-<code>/var/lib/restore-gui</code>, readable only by the administrator. Folders protected with
-older versions of this program keep their checkpoints in a hidden <code>.git</code> folder inside
-the folder.</p>
-<p class="warn">Checkpoints are on the same disk as your files. They let you undo changes and
-mistakes, but they are <b>not a backup</b>: if the disk breaks, both are lost. Also keep a copy of
-important files on another drive.</p>
+<h2 id="filemanager">From the file manager</h2>
+<p>Right-click a file or folder and choose <b>Earlier versions (Restore GUI)</b>. In Thunar it is
+under <b>Send To</b>. For a file in a protected folder, its list of versions opens straight away.</p>
 
-<h2>Removing checkpoints</h2>
-<p>Checkpoints use disk space; the amount is shown under the status line. To remove all of them,
-click the <b>⋮</b> button at the top right and choose <b>Delete all checkpoints of this
-folder…</b>. Your files are not touched.</p>
+<h2 id="notsaved">What is not saved</h2>
+<p>To keep checkpoints small, these are left out on purpose:</p>
+<ul>
+  <li>temporary and lock files that programs create while you work (names ending in <code>~</code>
+      or <code>.swp</code>, or starting with <code>~$</code> or <code>.~lock.</code>);</li>
+  <li>the trash, thumbnail and cache folders (<code>.Trash-…</code>, <code>.thumbnails</code>,
+      <code>.cache</code>), <code>Thumbs.db</code> and <code>.DS_Store</code>;</li>
+  <li>Restore GUI's own checkpoint store, if it is inside the folder (for example when you protect
+      your whole home folder);</li>
+  <li>separate Git projects and files you can't read (see
+      <a href="#messages">“Not everything could be saved”</a>).</li>
+</ul>
+<p>Empty folders are not kept either: a folder comes back when a file in it does.</p>
 
-<h2>For experienced users</h2>
+<h2 id="moving">Moving folders and USB drives</h2>
+<p>Checkpoints belong to a folder's <b>location</b>. If you rename or move a protected folder,
+Restore GUI sees it as a new folder with no checkpoints. The old checkpoints are not lost: the old
+name is listed in <b>Change folder</b> with <i>(missing)</i>. To use them again, move or rename the
+folder back.</p>
+<p>A folder on a USB drive can be protected too; its checkpoints are kept on the computer, not on the
+drive. Plug the drive in before you open the folder, or Restore GUI will report it as missing.
+While the drive is unplugged, no automatic checkpoints are made.</p>
+
+<h2 id="space">Disk space and deleting checkpoints</h2>
+<p>The space checkpoints use is shown under the folder's status line. Files that did not change are
+stored only once, so many checkpoints of a folder usually take much less space than many copies of
+it.</p>
+<p>Single checkpoints can't be deleted, so that your history can always be trusted. To remove all
+checkpoints of a folder, click <b>⋮</b> → <b>Delete all checkpoints of this folder…</b>. This also
+turns off its automatic checkpoints. Your files are not touched, but you can no longer go back to
+earlier versions.</p>
+<p>Checkpoints of your own folders are kept in <code>~/.local/share/restore-gui</code> (a hidden
+folder in your home folder). Checkpoints of administrator folders are kept in
+<code>/var/lib/restore-gui</code>, readable only by the administrator. A folder that already has a
+hidden <code>.git</code> folder (because an older version of this program protected it, or because it
+is a Git project) keeps its checkpoints there.</p>
+
+<h2 id="keys">Keyboard shortcuts</h2>
+<table>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Create a checkpoint</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find a file</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Choose a folder</td></tr>
+  <tr><td><kbd>F5</kbd></td><td>Refresh</td></tr>
+  <tr><td><kbd>F1</kbd></td><td>This help</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>Q</kbd></td><td>Close</td></tr>
+</table>
+
+<h2 id="experts">For experienced users</h2>
 <p>Restore GUI uses <a href="https://git-scm.com">git</a>. Each folder's checkpoints are a git
-repository whose working tree is the folder. Restores never rewrite history: they add new commits,
-so every earlier state stays available.</p>
+repository (named after the folder plus a hash of its path) whose working tree is the folder; file
+permissions are recorded alongside. Restores never rewrite history: they add new commits, so every
+earlier state stays available.</p>
+<p>If the folder already contains a <code>.git</code> directory, that repository is used as it is: its
+existing commits appear in History, checkpoints are new commits on the branch that is checked out,
+and its ignore rules apply. Files listed in <code>.gitignore</code> files inside a protected folder
+are never saved.</p>
+<p>Automatic checkpoints are cron entries running <code>restore-gui --auto-checkpoint
+<i>folder</i></code>, in your crontab or, for administrator folders, in
+<code>/etc/cron.d/restore-gui</code>. The command prints nothing when all went well, and exits with
+1 if the checkpoint failed, 2 if it was saved without some files, and 3 if none was needed but some
+files could not be saved.</p>
 </body>
 </html>
