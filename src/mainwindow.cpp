@@ -1102,8 +1102,7 @@ void MainWindow::updateActions()
 {
     const auto change = currentChange();
     const int checked = int(checkedChanges().size());
-    pushCompare->setEnabled(change && change->kind == FileChange::Kind::Modified && !change->permissionsOnly
-                            && folderState == Git::Presence::Present);
+    pushCompare->setEnabled(change && canCompare(*change));
     pushOpenOld->setEnabled(change && change->kind != FileChange::Kind::Added && !change->folder);
     pushRestoreFiles->setEnabled(checked > 0 && folderState == Git::Presence::Present);
     pushRestoreFiles->setText(checked > 0 ? tr("Restore %n checked file(s)", nullptr, checked)
@@ -1710,11 +1709,16 @@ void MainWindow::saveCheckpointVersion()
     }
 }
 
+bool MainWindow::canCompare(const FileChange &change) const
+{
+    return change.kind == FileChange::Kind::Modified && !change.permissionsOnly && folderState == Git::Presence::Present;
+}
+
 void MainWindow::compareSelected()
 {
     const auto change = currentChange();
     const auto target = targetCheckpoint();
-    if (change && target && change->kind == FileChange::Kind::Modified) {
+    if (change && target && canCompare(*change)) {
         compareVersion(*target, change->path, this);
     }
 }
@@ -2027,7 +2031,7 @@ void MainWindow::changesContextMenu(const QPoint &pos)
     menu.addAction(tr("Show all versions of this file…"), this, [this, historyPath] { showFileHistory(historyPath); });
     menu.addSeparator();
     QAction *compare = menu.addAction(tr("Compare with the current file"), this, &MainWindow::compareSelected);
-    compare->setEnabled(change->kind == FileChange::Kind::Modified);
+    compare->setEnabled(canCompare(*change));
     QAction *openOld = menu.addAction(tr("Open checkpoint version"), this, &MainWindow::openCheckpointVersion);
     QAction *saveOld = menu.addAction(tr("Save checkpoint version as…"), this, &MainWindow::saveCheckpointVersion);
     openOld->setEnabled(change->kind != FileChange::Kind::Added);

@@ -434,6 +434,40 @@ private slots:
         QCOMPARE(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "show", "HEAD:notes"}), QByteArray("new"));
     }
 
+    void compareActivationMatchesButton()
+    {
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QTemporaryDir dir;
+        writeFile(dir.filePath("notes"), "old");
+        QCOMPARE(Git(dir.path()).createCheckpoint("base"), Git::Result::Created);
+        writeFile(dir.filePath("notes"), "new");
+        setMode(dir.path(), 0750);
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", dir.path()});
+        MainWindow window(parser);
+        QCOMPARE(window.changesTree->topLevelItemCount(), 2);
+
+        QStringList dialogs;
+        QTimer dismiss;
+        connect(&dismiss, &QTimer::timeout, [&] {
+            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+                dialogs << dialog->windowTitle();
+                dialog->accept();
+            }
+        });
+        dismiss.start(10);
+        for (int i = 0; i < window.changesTree->topLevelItemCount(); ++i) {
+            auto *row = window.changesTree->topLevelItem(i);
+            window.changesTree->setCurrentItem(row);
+            const bool contentChanged = window.currentChange()->path == "notes";
+            QCOMPARE(window.pushCompare->isEnabled(), contentChanged);
+            dialogs.clear();
+            window.changesTree->itemActivated(row, 0);
+            QCOMPARE(dialogs, contentChanged ? QStringList {"Compare notes"} : QStringList {});
+        }
+    }
+
     void previewsKeepTheirRelativePaths()
     {
         WindowEnvironment environment;

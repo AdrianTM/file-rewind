@@ -134,6 +134,7 @@ private:
     void createFirstCheckpoint();
     void restoreCheckedFiles();
     void restoreWholeFolder();
+    bool canCompare(const FileChange &change) const;
     void compareSelected();
     void openCheckpointVersion();
     void saveCheckpointVersion();
