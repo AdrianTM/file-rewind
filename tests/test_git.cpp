@@ -8,6 +8,7 @@
 #include <QDesktopServices>
 #include <QListWidget>
 #include <QLockFile>
+#include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
 #include <QScopeGuard>
@@ -2807,6 +2808,158 @@ esac
         QVERIFY(git.restoreFolder(safety));
         QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
         QCOMPARE(modeOf(dir.path() + "/a.txt"), mode_t(0600));
+    }
+
+    void excludeFromCheckpoints_data()
+    {
+        QTest::addColumn<QString>("store");
+        QTest::newRow("central") << QString("central");
+        QTest::newRow("git project") << QString("project");
+        QTest::newRow("system folder") << QString("system");
+    }
+
+    void excludeFromCheckpoints()
+    {
+        QFETCH(QString, store);
+        QTemporaryDir dir, helperRoot;
+        if (store == "system" && !useHelper(helperRoot)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        if (store == "project") {
+            initRepo(dir.path());
+        }
+        QVERIFY(QDir().mkdir(dir.filePath("sub")));
+        const QString file = "sub/:[v]*?\\ ";
+        const QString rules = dir.filePath("sub/.gitignore");
+        writeFile(rules, "# existing rule without a newline");
+        writeFile(dir.filePath(file), "old");
+        writeFile(dir.filePath("sub/keep"), "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("before"), Git::Result::Created);
+        const QString before = git.checkpoints().first().id;
+        writeFile(dir.filePath(file), "current");
+        writeFile(dir.filePath("sub/keep"), "new content");
+        writeFile(dir.filePath("new"), "new file");
+
+        QVERIFY2(git.excludeFile(file), qPrintable(git.lastError()));
+        QVERIFY2(git.excludeFile("new"), qPrintable(git.lastError()));
+        QVERIFY2(git.excludeFile(file), qPrintable(git.lastError()));
+        QCOMPARE(readFile(rules), QByteArray("# existing rule without a newline\n/:\\[v\\]\\*\\?\\\\\\ \n"));
+        QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("/new\n"));
+        const ChangeScan pending = git.changesSince(before, true);
+        QVERIFY2(pending.ok(), qPrintable(pending.error));
+        QCOMPARE(pending.pendingExclusions, QStringList {file});
+        for (const FileChange &change : pending.changes) {
+            QVERIFY(change.path != file && change.path != "new");
+        }
+        QCOMPARE(git.createCheckpoint("just keep", Checkpoint::Kind::Manual, {"sub/keep"}), Git::Result::Created);
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, file), QByteArray("old"));
+        QCOMPARE(git.createCheckpoint("all", Checkpoint::Kind::Scheduled), Git::Result::Created);
+        const QString after = git.checkpoints().first().id;
+        bool ok = false;
+        QVERIFY(git.fileContent(after, file, &ok).isEmpty());
+        QVERIFY(!ok);
+        QVERIFY(git.fileContent(after, "new", &ok).isEmpty());
+        QVERIFY(!ok);
+        QCOMPARE(git.fileContent(before, file), QByteArray("old"));
+        QCOMPARE(readFile(dir.filePath(file)), QByteArray("current"));
+        QCOMPARE(readFile(dir.filePath("new")), QByteArray("new file"));
+        QCOMPARE(git.changesSince(after, true).changeCount(), 0);
+        QVERIFY(git.diff(before, {file}).contains("+current"));
+        QVERIFY(QFile::remove(dir.filePath(".gitignore")));
+        QCOMPARE(git.createCheckpoint("include again"), Git::Result::Created);
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "new"), QByteArray("new file"));
+    }
+
+    void pendingExclusionScanHandlesStagedNestedProject()
+    {
+        QTemporaryDir dir;
+        initRepo(dir.path());
+        const QString sub = dir.filePath("sub");
+        QVERIFY(QDir().mkdir(sub));
+        writeFile(sub + "/a", "saved");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("before"), Git::Result::Created);
+        const QString before = git.checkpoints().first().id;
+        initRepo(sub);
+        runGit(sub, {"add", "a"});
+        runGit(sub, {"commit", "-qm", "inner"});
+        runGit(dir.path(), {"rm", "--cached", "-r", "--", "sub"});
+        runGit(dir.path(), {"add", "--", "sub"});
+        QVERIFY(runGit(dir.path(), {"ls-files", "-s", "--", "sub"}).startsWith("160000 "));
+        const auto scan = git.changesSince(before, true);
+        QVERIFY2(scan.ok(), qPrintable(scan.error));
+        QVERIFY(scan.pendingExclusions.isEmpty());
+    }
+
+    void failedExclusionPreservesFilesAndIndex()
+    {
+        QTemporaryDir dir, elsewhere;
+        initRepo(dir.path());
+        const QString file = dir.filePath("notes");
+        writeFile(file, "saved");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("base"), Git::Result::Created);
+        writeFile(file, "staged");
+        runGit(dir.path(), {"add", "--", "notes"});
+        writeFile(file, "working");
+        QVERIFY(!git.excludeFile("notes"));
+        QVERIFY(!QFileInfo::exists(dir.filePath(".gitignore")));
+        QCOMPARE(runGit(dir.path(), {"show", ":notes"}), QByteArray("staged"));
+        runGit(dir.path(), {"restore", "--staged", "--", "notes"});
+        writeFile(elsewhere.filePath("rules"), "unchanged");
+        QVERIFY(QFile::link(elsewhere.filePath("rules"), dir.filePath(".gitignore")));
+        QVERIFY(!git.excludeFile("notes"));
+        QVERIFY(!git.excludeFile("../notes"));
+        QCOMPARE(readFile(elsewhere.filePath("rules")), QByteArray("unchanged"));
+        QCOMPARE(runGit(dir.path(), {"show", ":notes"}), QByteArray("saved"));
+        QCOMPARE(readFile(file), QByteArray("working"));
+    }
+
+    void excludeFromChangesMenu()
+    {
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QTemporaryDir dir;
+        writeFile(dir.filePath("notes"), "saved");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        writeFile(dir.filePath("new"), "keep locally");
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", dir.path()});
+        MainWindow window(parser);
+        window.show();
+        auto *tree = window.changesTree;
+        QCOMPARE(tree->topLevelItemCount(), 1);
+        QCOMPARE(tree->topLevelItem(0)->text(0), QString("new"));
+        QTimer::singleShot(0, [] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            QVERIFY(menu);
+            menu->close();
+            for (QAction *action : menu->actions()) {
+                if (action->text() == "Exclude from future checkpoints…") {
+                    QTimer::singleShot(0, [] {
+                        auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                        QVERIFY(box);
+                        for (auto *button : box->buttons()) {
+                            if (box->buttonRole(button) == QMessageBox::AcceptRole) {
+                                button->click();
+                                return;
+                            }
+                        }
+                        box->reject();
+                        QFAIL("Missing exclusion confirmation");
+                    });
+                    action->trigger();
+                    return;
+                }
+            }
+            QFAIL("Missing exclusion action");
+        });
+        window.changesContextMenu(tree->visualItemRect(tree->topLevelItem(0)).center());
+        QCOMPARE(tree->topLevelItemCount(), 1);
+        QCOMPARE(tree->topLevelItem(0)->text(0), QString(".gitignore"));
+        QCOMPARE(readFile(dir.filePath("new")), QByteArray("keep locally"));
     }
 
     void recreatedFileIsComparedWithSelectedCheckpoint_data()

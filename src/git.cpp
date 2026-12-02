@@ -1068,7 +1068,145 @@ Git::DeletionCheck Git::checkDeletion(const QByteArray &path, QSet<QString> *ski
     return DeletionCheck::Unknown;
 }
 
-ChangeScan Git::changesSince(const QString &id)
+bool Git::excludeFile(const QString &path)
+{
+    authCancelled = false;
+    error = folderEligibilityError(workTree);
+    if (!error.isEmpty()) {
+        return false;
+    }
+    const StoreLock lock(this);
+    if (!lock.locked) {
+        return false;
+    }
+    if (elevate) {
+        const CmdResult result = Cmd::runHelper({QStringLiteral("exclude-file"), repoDir, workTree, path});
+        if (!result.ok()) {
+            setError(result);
+        }
+        return result.ok();
+    }
+    return excludeFileHere(path);
+}
+
+bool Git::excludeFileHere(const QString &path)
+{
+    const QStringList parts = path.split('/');
+    const QString name = parts.last();
+    if (parts.contains(QString()) || parts.contains(QStringLiteral(".")) || parts.contains(QStringLiteral(".."))
+        || parts.contains(QStringLiteral(".git"), Qt::CaseInsensitive) || name == QLatin1String(".gitignore")
+        || path.contains(QChar::Null) || path.contains(QChar::ReplacementCharacter)
+        || name.contains('\n') || name.contains('\r')) {
+        error = tr("This file name cannot be added to .gitignore.");
+        return false;
+    }
+    const QFileInfo target(workTree + '/' + path);
+    const QString parent = target.absolutePath();
+    if (QFileInfo(parent).canonicalFilePath() != parent || (rootMode && !isTrustedPath(parent, trustUid))
+        || (!target.isSymLink() && !target.isFile())) {
+        error = tr("Choose a file inside the protected folder.");
+        return false;
+    }
+    QStringList projects, uncertain;
+    bool complete = false;
+    if (!projectRoots({path}, &projects, &uncertain, &complete, false)) {
+        return false;
+    }
+    if (!projects.isEmpty() || !uncertain.isEmpty() || !complete) {
+        error = tr("The file may belong to a separate Git project.");
+        return false;
+    }
+    const QStringList remove {QStringLiteral("rm"), QStringLiteral("--cached"), QStringLiteral("--ignore-unmatch")};
+    const QStringList fileArg {QStringLiteral("--"), path};
+    // Refuse to discard a separately staged version or an unresolved merge.
+    const CmdResult conflicts = git({QStringLiteral("ls-files"), QStringLiteral("-u"), QStringLiteral("-z"),
+                                     QStringLiteral("--"), path});
+    if (!conflicts.ok()) {
+        setError(conflicts);
+        return false;
+    }
+    if (!conflicts.out.isEmpty()) {
+        error = tr("Resolve the Git merge conflict for this file before excluding it.");
+        return false;
+    }
+    const CmdResult ready = git(remove + QStringList {QStringLiteral("--dry-run")} + fileArg);
+    if (!ready.ok()) {
+        setError(ready);
+        return false;
+    }
+
+    // An anchored literal rule in the file's own directory takes precedence over parent rules.
+    QByteArray rule("/");
+    for (const char c : name.toUtf8()) {
+        if (QByteArrayView("\\*?[] ").contains(c)) {
+            rule += '\\';
+        }
+        rule += c;
+    }
+    const QString rulesPath = parent + QStringLiteral("/.gitignore");
+    const QFileInfo rulesInfo(rulesPath);
+    if (rulesInfo.isSymLink() || (rulesInfo.exists() && (!rulesInfo.isFile()
+        || (rootMode && !isTrustedPath(rulesPath, trustUid))))) {
+        error = tr("%1 must be a regular, writable file.").arg(rulesPath);
+        return false;
+    }
+    // Append in place to preserve the file's permissions and any existing rules verbatim.
+    const int fd = ::open(QFile::encodeName(rulesPath).constData(),
+                          O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        error = tr("Could not open %1: %2").arg(rulesPath, QString::fromLocal8Bit(std::strerror(errno)));
+        return false;
+    }
+    QFile rules;
+    if (!rules.open(fd, QIODevice::ReadWrite | QIODevice::Append, QFileDevice::AutoCloseHandle)) {
+        ::close(fd);
+        error = rules.errorString();
+        return false;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        error = tr("%1 must be a regular file with no other links.").arg(rulesPath);
+        return false;
+    }
+    // Read enough of the tail to recognize our last rule on a retry, with either line ending.
+    if (!rules.seek(std::max<qint64>(0, rules.size() - rule.size() - 4))) {
+        error = rules.errorString();
+        return false;
+    }
+    const QByteArray tail = rules.readAll();
+    if (rules.error() != QFileDevice::NoError) {
+        error = rules.errorString();
+        return false;
+    }
+    const QByteArray newline = tail.endsWith("\r\n") ? QByteArray("\r\n") : QByteArray("\n");
+    QByteArray last = tail;
+    if (last.endsWith(newline)) {
+        last.chop(newline.size());
+    }
+    if (last != rule && !last.endsWith('\n' + rule)) {
+        const QByteArray append = (!tail.isEmpty() && !tail.endsWith('\n') ? newline : QByteArray()) + rule + newline;
+        if (rules.write(append) != append.size() || !rules.flush()) {
+            error = rules.errorString();
+            return false;
+        }
+    }
+    const CmdResult ignored = git({QStringLiteral("--no-literal-pathspecs"), QStringLiteral("check-ignore"),
+                                   QStringLiteral("--no-index"), QStringLiteral("--"), QStringLiteral("./") + path});
+    if (!ignored.ok()) {
+        setError(ignored);
+        error = tr("Git could not apply the rule in %1.").arg(rulesPath) + '\n' + error;
+        return false;
+    }
+    const CmdResult removed = git(remove + fileArg);
+    if (!removed.ok()) {
+        setError(removed);
+        error = tr("The ignore rule was saved, but Git could not stop tracking the file.") + '\n' + error;
+        return false;
+    }
+    return true;
+}
+
+ChangeScan Git::changesSince(const QString &id, bool forNextCheckpoint)
 {
     const QString ineligible = folderEligibilityError(workTree);
     if (!ineligible.isEmpty()) {
@@ -1140,6 +1278,26 @@ ChangeScan Git::changesSince(const QString &id)
         }
     }
 
+    QSet<QByteArray> pendingExclusions;
+    if (forNextCheckpoint && !recreated.isEmpty()) {
+        // A staged removal whose working copy is ignored leaves the next full checkpoint.
+        // Historical comparisons still compare that working copy against the saved bytes.
+        QByteArray names;
+        for (const QByteArray &path : std::as_const(recreated)) {
+            names += "./" + path + '\0'; // a leading colon in a name is literal
+        }
+        const CmdResult ignored = git({QStringLiteral("--no-literal-pathspecs"), QStringLiteral("check-ignore"),
+                                       QStringLiteral("--no-index"), QStringLiteral("-z"), QStringLiteral("--stdin")}, names);
+        if (!ignored.ok() && ignored.exitCode != 1) {
+            setError(ignored);
+            return failure();
+        }
+        for (const QByteArray &name : ignored.out.split('\0')) {
+            if (name.startsWith("./") && recreated.remove(name.mid(2))) {
+                pendingExclusions.insert(name.mid(2));
+            }
+        }
+    }
     if (!recreated.isEmpty()) {
         const CmdResult compared = compareSaved(id, {}, recreated.values().join('\0') + '\0');
         if (!compared.ok()) {
@@ -1170,7 +1328,7 @@ ChangeScan Git::changesSince(const QString &id)
         }
     }
 
-    if (!addPermissionChanges(id, &changes, skipped)) {
+    if (!addPermissionChanges(id, &changes, skipped, pendingExclusions)) {
         return failure();
     }
     std::sort(changes.begin(), changes.end(),
@@ -1182,11 +1340,17 @@ ChangeScan Git::changesSince(const QString &id)
     skippedFolders.sort();
     const QString note = skipped.isEmpty() ? QString()
         : tr("Some folders could not be read, so changes in them are not shown:") + '\n' + skippedFolders.join('\n');
-    return {changes, {}, note};
+    QStringList excludedNames;
+    for (const QByteArray &path : std::as_const(pendingExclusions)) {
+        excludedNames << QString::fromUtf8(path);
+    }
+    excludedNames.sort();
+    return {changes, {}, note, excludedNames};
 }
 
 // Files whose contents are the same as in checkpoint id but whose permissions or owner differ
-bool Git::addPermissionChanges(const QString &id, QList<FileChange> *changes, const QSet<QString> &inaccessible)
+bool Git::addPermissionChanges(const QString &id, QList<FileChange> *changes, const QSet<QString> &inaccessible,
+                               const QSet<QByteArray> &excluded)
 {
     Metadata saved;
     const auto status = id.isEmpty() ? MetaStatus::None : readMetadata(id, &saved);
@@ -1199,7 +1363,7 @@ bool Git::addPermissionChanges(const QString &id, QList<FileChange> *changes, co
     }
     QSet<QByteArray> needed;
     for (auto it = saved.cbegin(); it != saved.cend(); ++it) {
-        if (!listed.contains(it.key())) {
+        if (!listed.contains(it.key()) && !excluded.contains(it.key())) {
             needed.insert(it.key());
         }
     }

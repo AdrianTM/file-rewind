@@ -706,7 +706,7 @@ void MainWindow::refresh()
                                   tr("Try again"), [this] { refresh(); });
         return;
     }
-    unsaved = checkpointList.isEmpty() ? ChangeScan() : git.changesSince(checkpointList.first().id);
+    unsaved = checkpointList.isEmpty() ? ChangeScan() : git.changesSince(checkpointList.first().id, true);
     setBusy(false, false);
     lastRefresh = QDateTime::currentDateTime();
 
@@ -778,11 +778,11 @@ void MainWindow::updateStatus()
         statusText->setText(QStringLiteral("<b>%1</b>").arg(tr("Folder not found")) + details);
         pushCreate->setEnabled(false);
         pushCreate->setToolTip(tr("The folder does not exist"));
-    } else if (!unsaved.changes.isEmpty() || !unsaved.incompleteNote.isEmpty()) {
+    } else if (unsaved.changeCount() > 0 || !unsaved.incompleteNote.isEmpty()) {
         statusDot->setPixmap(dotPixmap(QColor(0xe5, 0xa5, 0x0a)));
         QStringList status;
-        if (!unsaved.changes.isEmpty()) {
-            status << tr("%n change(s) not saved in a checkpoint yet", nullptr, int(unsaved.changes.size()));
+        if (unsaved.changeCount() > 0) {
+            status << tr("%n change(s) not saved in a checkpoint yet", nullptr, int(unsaved.changeCount()));
         }
         if (!unsaved.incompleteNote.isEmpty()) {
             status << tr("Some folders could not be checked");
@@ -868,17 +868,17 @@ void MainWindow::populateTimeline(const QString &selectId)
     auto *now = new QListWidgetItem(tr("Now"), timeline);
     now->setData(TimelineRole::Type, int(TimelineType::Now));
     now->setData(TimelineRole::IsFirst, true);
-    now->setData(TimelineRole::Highlight, !unsaved.changes.isEmpty());
+    now->setData(TimelineRole::Highlight, unsaved.changeCount() > 0);
     if (!unsaved.ok()) {
         now->setData(TimelineRole::Subtitle, tr("Changes could not be checked"));
     } else if (folderState == Git::Presence::Missing) {
         now->setData(TimelineRole::Subtitle, tr("Folder not found"));
-    } else if (!unsaved.incompleteNote.isEmpty() && unsaved.changes.isEmpty()) {
+    } else if (!unsaved.incompleteNote.isEmpty() && unsaved.changeCount() == 0) {
         now->setData(TimelineRole::Subtitle, tr("Some folders could not be checked"));
     } else {
-        now->setData(TimelineRole::Subtitle, unsaved.changes.isEmpty()
+        now->setData(TimelineRole::Subtitle, unsaved.changeCount() == 0
                                                  ? tr("Same as the last checkpoint")
-                                                 : tr("%n unsaved change(s)", nullptr, int(unsaved.changes.size())));
+                                                 : tr("%n unsaved change(s)", nullptr, int(unsaved.changeCount())));
     }
 
     QString lastHeading;
@@ -1047,8 +1047,19 @@ void MainWindow::showChangesForSelection()
             changesTree->setCurrentItem(row);
         }
     }
+    for (const QString &path : std::as_const(scan.pendingExclusions)) {
+        const QFileInfo info(path);
+        auto *row = new QTreeWidgetItem(changesTree);
+        row->setText(0, info.fileName());
+        row->setIcon(0, iconForFile(path));
+        row->setText(1, tr("Exclusion pending"));
+        row->setText(2, info.path() == QLatin1String(".") ? QString() : info.path());
+        row->setToolTip(0, path);
+        row->setToolTip(1, tr("The next checkpoint of the whole folder will exclude this file."));
+        row->setFlags(Qt::ItemIsEnabled);
+    }
     changesTree->setSortingEnabled(true);
-    if (shownChanges.isEmpty() || !scan.incompleteNote.isEmpty()) {
+    if ((scan.pendingExclusions.isEmpty() && shownChanges.isEmpty()) || !scan.incompleteNote.isEmpty()) {
         auto *row = new QTreeWidgetItem(changesTree);
         if (!scan.ok()) {
             row->setText(0, tr("The changes could not be checked.") + '\n' + scan.error);
@@ -1359,9 +1370,14 @@ void MainWindow::createCheckpoint()
     auto *onlyChecked = new QCheckBox(tr("Only save the %n checked file(s)", nullptr, int(checked.size())), &dialog);
     onlyChecked->setVisible(!checked.isEmpty());
     QString allChanges = unsaved.ok() ? describeChanges(unsaved.changes) : tr("The changes could not be checked.");
+    if (!unsaved.pendingExclusions.isEmpty()) {
+        const QString note = tr("The next checkpoint of the whole folder will exclude %n file(s).", nullptr,
+                                int(unsaved.pendingExclusions.size()));
+        allChanges = unsaved.changes.isEmpty() ? note : allChanges + QStringLiteral("<br>") + note;
+    }
     if (!unsaved.incompleteNote.isEmpty()) {
         const QString note = htmlEscape(unsaved.incompleteNote).replace('\n', QStringLiteral("<br>"));
-        allChanges = unsaved.changes.isEmpty() ? note : allChanges + QStringLiteral("<br>") + note;
+        allChanges = unsaved.changeCount() == 0 ? note : allChanges + QStringLiteral("<br>") + note;
     }
     auto *summary = new QLabel(QStringLiteral("<small>%1</small>").arg(allChanges), &dialog);
     summary->setWordWrap(true);
@@ -2051,6 +2067,38 @@ void MainWindow::changesContextMenu(const QPoint &pos)
     menu.addAction(tr("Show in file manager"), this, &MainWindow::showInFileManager);
     menu.addSeparator();
     const QString path = change->path;
+    if (nowSelected() && change->kind != FileChange::Kind::Deleted && folderState == Git::Presence::Present
+        && !path.endsWith('/') && QFileInfo(path).fileName() != QLatin1String(".gitignore")) {
+        menu.addAction(tr("Exclude from future checkpoints…"), this, [this, path] {
+            QMessageBox box(QMessageBox::Question, tr("Exclude from future checkpoints"),
+                            tr("Exclude “%1” from future checkpoints?").arg(path), QMessageBox::Cancel, this);
+            box.setTextFormat(Qt::PlainText);
+            QString explanation = tr("File Rewind will add a rule to .gitignore in the file’s folder, creating "
+                                     "it if needed. Your file stays on disk and earlier checkpoints keep their copies.");
+            if (git.storage() == Git::Storage::InFolder) {
+                explanation += QStringLiteral("\n\n") + tr("If Git already tracks this file, its removal from the "
+                                                        "repository will be staged for your next commit.");
+            }
+            box.setInformativeText(explanation);
+            auto *exclude = box.addButton(tr("Exclude file"), QMessageBox::AcceptRole);
+            box.setDefaultButton(QMessageBox::Cancel);
+            box.exec();
+            if (box.clickedButton() != exclude) {
+                return;
+            }
+            setBusy(true);
+            const bool ok = git.excludeFile(path);
+            setBusy(false);
+            if (!ok) {
+                showFailure(tr("The file could not be excluded."));
+                return;
+            }
+            refresh();
+            notification->showMessage(NotificationBar::Type::Success,
+                                      tr("Excluded “%1” from future checkpoints.").arg(htmlEscape(path)));
+        });
+        menu.addSeparator();
+    }
     menu.addAction(tr("Restore this file"), this, [this, path] {
         for (int i = 0; i < changesTree->topLevelItemCount(); ++i) {
             QTreeWidgetItem *row = changesTree->topLevelItem(i);

@@ -295,6 +295,13 @@ op_git() {
     fi
     require_trusted_store
 
+    if [[ $# == 5 && $1 == --no-literal-pathspecs && $2 == check-ignore &&
+          $3 == --no-index && $4 == -z && $5 == --stdin ]]; then
+        [[ -d $FOLDER ]] || die "the folder does not exist"
+        git_command
+        exec "${GITCMD[@]}" "$@"
+    fi
+
     # The safety add can exclude untracked projects without a commit. Require literal pathspecs
     # so even names containing Git pathspec syntax are taken literally.
     if [[ $1 == --no-literal-pathspecs ]]; then
@@ -505,6 +512,15 @@ require_installed_program() {
     if [[ ! -x $PROGRAM ]] || ! trusted_file "$PROGRAM" || ! trusted_path "$PROGRAM"; then
         die "$PROGRAM is not installed"
     fi
+}
+
+op_exclude_file() {
+    (($# == 3)) && valid_relative "$3" || die "invalid path"
+    select_repository "$1" "$2"
+    require_trusted_store
+    require_caller_holds_lock
+    require_installed_program
+    exec "$PROGRAM" --internal-metadata exclude "$STORE" "$FOLDER" "$3"
 }
 
 op_record_metadata() {
@@ -829,6 +845,7 @@ unlock) op_unlock "$@" ;;
 schedule) op_schedule "$@" ;;
 clean-schedules) op_clean_schedules "$@" ;;
 metadata) op_metadata "$@" ;;
+exclude-file) op_exclude_file "$@" ;;
 record-metadata) op_record_metadata "$@" ;;
 check-restore) restore_step check "$@" ;;
 restore) restore_step restore "$@" ;;

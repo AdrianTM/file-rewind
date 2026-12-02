@@ -64,6 +64,8 @@ struct ChangeScan {
     QList<FileChange> changes;
     QString error;
     QString incompleteNote; // readable entries are still in changes
+    QStringList pendingExclusions; // tracked files leaving the next whole-folder checkpoint
+    [[nodiscard]] qsizetype changeCount() const { return changes.size() + pendingExclusions.size(); }
     [[nodiscard]] bool ok() const { return error.isEmpty(); }
 };
 
@@ -133,7 +135,8 @@ public:
     [[nodiscard]] bool isProtected(); // has at least one checkpoint
     [[nodiscard]] QList<Checkpoint> checkpoints();
     bool readCheckpoints(QList<Checkpoint> &list); // empty on success means there is no history
-    [[nodiscard]] ChangeScan changesSince(const QString &id);
+    [[nodiscard]] ChangeScan changesSince(const QString &id, bool forNextCheckpoint = false);
+    bool excludeFile(const QString &path);
     [[nodiscard]] QString diff(const QString &id, const QStringList &files, bool *ok = nullptr);
     [[nodiscard]] QList<FileVersion> fileHistory(const QString &path); // newest first
     [[nodiscard]] QStringList filesEverSaved(); // every path that appears in any checkpoint
@@ -162,6 +165,7 @@ public:
     static void setFailMetadataForTesting(bool on);   // make applying metadata fail
     static void setFailRecordForTesting(bool on);     // make recording metadata fail
     // Used as root for the helper: metadata derived from the trusted store and the folder only
+    bool excludeFileHere(const QString &path);
     bool recordMetadataHere(const QStringList &selection);
     bool applyMetadataHere(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole);
     bool checkPrivateCreationHere(const QString &targetId, const QString &safetyId, const QStringList &files,
@@ -240,7 +244,8 @@ private:
     bool scanMetadata(Metadata *out);
     bool statPaths(const QList<QByteArray> &paths, Metadata *out);
     bool scanMetadataFor(const QSet<QByteArray> &needed, Metadata *out, const QSet<QString> &inaccessible = {});
-    bool addPermissionChanges(const QString &id, QList<FileChange> *changes, const QSet<QString> &inaccessible);
+    bool addPermissionChanges(const QString &id, QList<FileChange> *changes, const QSet<QString> &inaccessible,
+                              const QSet<QByteArray> &excluded);
     enum class DeletionCheck { Deleted, Present, Unknown, Failed };
     DeletionCheck checkDeletion(const QByteArray &path, QSet<QString> *skipped);
     MetaStatus readMetadata(const QString &id, Metadata *out);

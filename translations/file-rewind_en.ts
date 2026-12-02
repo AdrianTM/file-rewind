@@ -15,6 +15,13 @@
 <context>
     <name>MainWindow</name>
     <message numerus="yes">
+        <source>The next checkpoint of the whole folder will exclude %n file(s).</source>
+        <translation>
+            <numerusform>The next checkpoint of the whole folder will exclude %n file.</numerusform>
+            <numerusform>The next checkpoint of the whole folder will exclude %n files.</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
         <location filename="../src/mainwindow.cpp" line="708"/>
         <source>This folder has %n file(s) (%1).</source>
         <translation>

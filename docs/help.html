@@ -134,6 +134,14 @@ checkpoints are still kept.</p>
 <p>If you are not sure which checkpoint has the version you want, use
 <a href="#find">Find a file</a> instead: it shows every version of one file.</p>
 
+<h3>…exclude a file from future checkpoints?</h3>
+<p>Select <b>Now</b>, right-click the file in the changes list, and choose <b>Exclude from future checkpoints…</b>.
+File Rewind keeps the file on disk and adds its name to <code>.gitignore</code> in the same folder.
+If the file was already tracked, the next checkpoint of the whole folder records its removal. Earlier checkpoints
+keep their copies. In an existing Git project, this also stages the removal for the next commit.
+To include the file again, remove its rule from <code>.gitignore</code> and create a checkpoint of the whole folder. Git also applies these rules in any enclosing
+project or in projects configured to use this <code>.gitignore</code> as their global ignore file.</p>
+
 <h3>…throw away the changes I made since the last checkpoint?</h3>
 <p>Select <b>Now</b>. The list shows what you changed since the last checkpoint. Tick the files and
 click <b>Restore checked files</b> to put just those back, or click <b>Restore whole folder…</b> to
@@ -284,8 +292,7 @@ permissions are recorded alongside. Restores never rewrite history: they add new
 earlier state stays available.</p>
 <p>If the folder already contains a <code>.git</code> directory, that repository is used as it is: its
 existing commits appear in History, checkpoints are new commits on the branch that is checked out,
-and its ignore rules apply. Files listed in <code>.gitignore</code> files inside a protected folder
-are never saved.</p>
+and its ignore rules apply. Git skips untracked files that match rules in <code>.gitignore</code>.</p>
 <p>Automatic checkpoints are cron entries running <code>file-rewind --auto-checkpoint
 <i>folder</i></code>, in your crontab or, for administrator folders, in
 <code>/etc/cron.d/file-rewind</code>. The command prints nothing when all went well, and exits with

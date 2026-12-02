@@ -112,7 +112,8 @@ int internalMetadata(const QStringList &args)
                              // whole: no paths; files: at least one
                              && ((args.at(6) == QLatin1String("whole") && args.size() == 7)
                                  || (args.at(6) == QLatin1String("files") && args.size() > 7));
-    if (!record && !restoreStep) {
+    const bool exclude = step == QLatin1String("exclude") && args.size() == 4;
+    if (!record && !restoreStep && !exclude) {
         qWarning("usage");
         return 3;
     }
@@ -128,7 +129,9 @@ int internalMetadata(const QStringList &args)
         return 3;
     }
     bool ok = false;
-    if (record) {
+    if (exclude) {
+        ok = git.excludeFileHere(args.at(3));
+    } else if (record) {
         ok = git.recordMetadataHere(args.mid(3));
     } else {
         git.setLockHolder(args.at(3));
