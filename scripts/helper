@@ -523,6 +523,17 @@ op_exclude_file() {
     exec "$PROGRAM" --internal-metadata exclude "$STORE" "$FOLDER" "$3"
 }
 
+# Undo the latest exclusion: STORE FOLDER PATH. What to take back is read from the store, never
+# from the caller
+op_unexclude_file() {
+    (($# == 3)) && valid_relative "$3" || die "invalid path"
+    select_repository "$1" "$2"
+    require_trusted_store
+    require_caller_holds_lock
+    require_installed_program
+    exec "$PROGRAM" --internal-metadata unexclude "$STORE" "$FOLDER" "$3"
+}
+
 op_record_metadata() {
     if (($# < 3)) || [[ $3 != -- ]]; then
         die "usage"
@@ -846,6 +857,7 @@ schedule) op_schedule "$@" ;;
 clean-schedules) op_clean_schedules "$@" ;;
 metadata) op_metadata "$@" ;;
 exclude-file) op_exclude_file "$@" ;;
+unexclude-file) op_unexclude_file "$@" ;;
 record-metadata) op_record_metadata "$@" ;;
 check-restore) restore_step check "$@" ;;
 restore) restore_step restore "$@" ;;

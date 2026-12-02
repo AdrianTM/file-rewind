@@ -35,6 +35,7 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QSet>
 #include <QStandardPaths>
 #include <QSysInfo>
@@ -185,6 +186,8 @@ bool testForceElevation = false;
 bool testActAsRoot = false;
 bool testFailMetadata = false;
 bool testFailRecord = false;
+bool testFailExclusion = false;
+int testShortAppend = -1;
 QString testLockHolder;
 bool testFailGitlinkCheck = false;
 int lockWaitMs = 20000;
@@ -390,6 +393,16 @@ void Git::setActAsRootForTesting(int uid)
 void Git::setFailMetadataForTesting(bool on)
 {
     testFailMetadata = on;
+}
+
+void Git::setShortAppendForTesting(int bytes)
+{
+    testShortAppend = bytes;
+}
+
+void Git::setFailExclusionForTesting(bool on)
+{
+    testFailExclusion = on;
 }
 
 void Git::setFailRecordForTesting(bool on)
@@ -663,7 +676,9 @@ CmdResult Git::git(const QStringList &args, const QByteArray &input, const QStri
     }
     fullArgs += args;
     // A fixed locale: some of git's messages are recognised ("no note found")
-    QStringList env {QStringLiteral("LC_ALL=C"), QStringLiteral("LANGUAGE=")};
+    // Never an alternate index inherited from the environment: every command uses the same one
+    QStringList env {QStringLiteral("-u"), QStringLiteral("GIT_INDEX_FILE"), QStringLiteral("LC_ALL=C"),
+                     QStringLiteral("LANGUAGE=")};
     if (!temporaryIndex.isEmpty()) {
         env << QStringLiteral("GIT_INDEX_FILE=") + temporaryIndex;
     }
@@ -1068,6 +1083,87 @@ Git::DeletionCheck Git::checkDeletion(const QByteArray &path, QSet<QString> *ski
     return DeletionCheck::Unknown;
 }
 
+namespace
+{
+// What the latest exclusion changed, kept in the store: an undo takes nothing but the path from
+// its caller (the helper's caller included)
+struct ExclusionRecord {
+    QString path;
+    QByteArray entry;     // the index entry as "mode object stage" (ls-files -s); empty: not tracked
+    qint64 offset {0};    // the size of .gitignore before the rule was appended
+    QByteArray appended;  // exactly what was appended; empty: the rule was already there
+    bool created {false}; // .gitignore did not exist before
+};
+const QString exclusionMagic = QStringLiteral("file-rewind-exclusion-1");
+
+bool writeFully(int fd, const QByteArray &data)
+{
+    for (qsizetype done = 0; done < data.size();) {
+        const ssize_t written = ::write(fd, data.constData() + done, size_t(data.size() - done));
+        if (written < 0 && errno != EINTR) {
+            return false;
+        }
+        done += std::max<ssize_t>(written, 0);
+    }
+    return true;
+}
+
+// A new private file renamed over name: never written through whatever is at name now
+bool replacePrivately(const QByteArray &name, const QByteArray &data)
+{
+    const QByteArray temporary = name + ".new-" + QByteArray::number(QRandomGenerator::global()->generate64(), 16);
+    const int fd = ::open(temporary.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    bool ok = writeFully(fd, data) && ::fsync(fd) == 0;
+    ok = ::close(fd) == 0 && ok;
+    if (ok && ::rename(temporary.constData(), name.constData()) == 0) {
+        return true;
+    }
+    ::unlink(temporary.constData());
+    return false;
+}
+
+// A file or symlink entry (the only kinds that are excluded and given back)
+bool validIndexEntry(const QByteArray &entry)
+{
+    static const QRegularExpression valid(QStringLiteral("^(100644|100755|120000) [0-9a-f]{40}([0-9a-f]{24})? 0$"));
+    return valid.match(QString::fromLatin1(entry)).hasMatch();
+}
+
+// The appended bytes still end the same, singly linked .gitignore that rules has open
+bool rulesEndWith(QFile &rules, const QString &rulesPath, qint64 offset, const QByteArray &appended)
+{
+    struct stat named {};
+    struct stat opened {};
+    if (!rules.isOpen() || ::lstat(QFile::encodeName(rulesPath).constData(), &named) != 0
+        || ::fstat(rules.handle(), &opened) != 0 || named.st_dev != opened.st_dev || named.st_ino != opened.st_ino
+        || opened.st_nlink != 1 || !rules.seek(0)) {
+        return false;
+    }
+    const QByteArray content = rules.readAll();
+    return rules.error() == QFileDevice::NoError && content.size() == offset + appended.size()
+           && content.endsWith(appended);
+}
+
+// Takes back the appended bytes (checked with rulesEndWith right before): truncating cannot touch
+// the rules that were there before
+bool dropAppended(QFile &rules, const QString &rulesPath, qint64 offset, bool created)
+{
+    if (created) {
+        rules.close();
+        return QFile::remove(rulesPath);
+    }
+    return rules.resize(offset);
+}
+} // namespace
+
+QString Git::exclusionRecordPath() const
+{
+    return repoDir + QStringLiteral("/file-rewind-exclusion");
+}
+
 bool Git::excludeFile(const QString &path)
 {
     authCancelled = false;
@@ -1089,7 +1185,29 @@ bool Git::excludeFile(const QString &path)
     return excludeFileHere(path);
 }
 
-bool Git::excludeFileHere(const QString &path)
+bool Git::undoExclusion(const QString &path)
+{
+    authCancelled = false;
+    error = folderEligibilityError(workTree);
+    if (!error.isEmpty()) {
+        return false;
+    }
+    const StoreLock lock(this);
+    if (!lock.locked) {
+        return false;
+    }
+    if (elevate) {
+        const CmdResult result = Cmd::runHelper({QStringLiteral("unexclude-file"), repoDir, workTree, path});
+        if (!result.ok()) {
+            setError(result);
+        }
+        return result.ok();
+    }
+    return undoExclusionHere(path);
+}
+
+// The .gitignore next to path and the anchored literal rule for its name
+bool Git::exclusionRule(const QString &path, QString *rulesPath, QByteArray *rule)
 {
     const QStringList parts = path.split('/');
     const QString name = parts.last();
@@ -1100,10 +1218,160 @@ bool Git::excludeFileHere(const QString &path)
         error = tr("This file name cannot be added to .gitignore.");
         return false;
     }
+    const QString parent = QFileInfo(workTree + '/' + path).absolutePath();
+    if (QFileInfo(parent).canonicalFilePath() != parent || (rootMode && !isTrustedPath(parent, trustUid))) {
+        error = tr("Choose a file inside the protected folder.");
+        return false;
+    }
+    // An anchored literal rule in the file's own directory takes precedence over parent rules.
+    rule->clear();
+    *rule += '/';
+    for (const char c : name.toUtf8()) {
+        if (QByteArrayView("\\*?[] ").contains(c)) {
+            *rule += '\\';
+        }
+        *rule += c;
+    }
+    *rulesPath = parent + QStringLiteral("/.gitignore");
+    return true;
+}
+
+// Opens .gitignore in place (appending creates it), preserving its permissions
+bool Git::openRules(const QString &rulesPath, bool append, QFile *rules, bool *created)
+{
+    const QFileInfo rulesInfo(rulesPath);
+    if (rulesInfo.isSymLink() || (rulesInfo.exists() && (!rulesInfo.isFile()
+        || (rootMode && !isTrustedPath(rulesPath, trustUid))))) {
+        error = tr("%1 must be a regular, writable file.").arg(rulesPath);
+        return false;
+    }
+    // Created only if this very open makes it, so nobody else's new file is ever taken for ours
+    const QByteArray name = QFile::encodeName(rulesPath);
+    const int flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (append ? O_APPEND : 0);
+    int fd = append ? ::open(name.constData(), flags | O_CREAT | O_EXCL, 0666) : -1;
+    if (created) {
+        *created = fd >= 0;
+    }
+    if (fd < 0 && (!append || errno == EEXIST)) {
+        fd = ::open(name.constData(), flags);
+    }
+    if (fd < 0) {
+        error = tr("Could not open %1: %2").arg(rulesPath, QString::fromLocal8Bit(std::strerror(errno)));
+        return false;
+    }
+    const QIODevice::OpenMode mode = append ? QIODevice::ReadWrite | QIODevice::Append : QIODevice::ReadWrite;
+    if (!rules->open(fd, mode, QFileDevice::AutoCloseHandle)) {
+        ::close(fd);
+        error = rules->errorString();
+        return false;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        error = tr("%1 must be a regular file with no other links.").arg(rulesPath);
+        return false;
+    }
+    return true;
+}
+
+// Runs change on a private copy of the index while holding Git's own index lock, then makes the
+// copy the index the way Git does (when change sets *write), so no other Git process can change
+// the index in between.
+bool Git::withIndexLocked(const std::function<bool(const QString &index, bool *write)> &change)
+{
+    const QString indexPath = repoDir + QStringLiteral("/index");
+    const QByteArray indexName = QFile::encodeName(indexPath);
+    const QByteArray lockName = indexName + ".lock";
+    const int lockFd = ::open(lockName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lockFd < 0) {
+        error = errno == EEXIST
+                    ? tr("Git is busy with this folder (%1). Try again in a moment.").arg(QFile::decodeName(lockName))
+                    : tr("Could not open %1: %2").arg(QFile::decodeName(lockName),
+                                                      QString::fromLocal8Bit(std::strerror(errno)));
+        return false;
+    }
+    bool published = false;
+    const auto unlock = qScopeGuard([&] {
+        ::close(lockFd);
+        if (!published) {
+            ::unlink(lockName.constData());
+        }
+    });
+    // Inspected only now that no Git process can replace it
+    struct stat indexStat {};
+    mode_t mode = 0;
+    const bool hasIndex = ::lstat(indexName.constData(), &indexStat) == 0;
+    if (hasIndex) {
+        if (!S_ISREG(indexStat.st_mode)) {
+            error = tr("%1 must be a regular file.").arg(indexPath);
+            return false;
+        }
+        mode = indexStat.st_mode & 0666;
+    } else if (errno == ENOENT) {
+        mode = ::umask(0);
+        ::umask(mode);
+        mode = 0666 & ~mode;
+    } else {
+        error = tr("Could not open %1: %2").arg(indexPath, QString::fromLocal8Bit(std::strerror(errno)));
+        return false;
+    }
+    QTemporaryDir scratch(repoDir + QStringLiteral("/file-rewind-XXXXXX")); // private, removed afterwards
+    if (!scratch.isValid()) {
+        error = tr("Could not create a temporary folder in %1.").arg(repoDir);
+        return false;
+    }
+    const QString copy = scratch.filePath(QStringLiteral("index"));
+    // With the index's own timestamp: Git compares files' times with it to tell which ones it must
+    // read again to see a change
+    const struct timespec indexTimes[2] = {indexStat.st_atim, indexStat.st_mtim};
+    if (hasIndex && (!QFile::copy(indexPath, copy)
+                     || ::utimensat(AT_FDCWD, QFile::encodeName(copy).constData(), indexTimes, AT_SYMLINK_NOFOLLOW) != 0)) {
+        error = tr("Could not copy %1.").arg(indexPath);
+        return false;
+    }
+    bool write = false;
+    if (!change(copy, &write)) {
+        return false;
+    }
+    if (!write) {
+        return true;
+    }
+    const int copyFd = ::open(QFile::encodeName(copy).constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat copyStat {};
+    QFile updated;
+    const bool opened = copyFd >= 0 && ::fstat(copyFd, &copyStat) == 0 && S_ISREG(copyStat.st_mode)
+                        && updated.open(copyFd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle);
+    if (copyFd >= 0 && !opened) {
+        ::close(copyFd);
+    }
+    const QByteArray content = opened ? updated.readAll() : QByteArray();
+    // Published with the time Git wrote it, as Git itself would have
+    const struct timespec copyTimes[2] = {copyStat.st_atim, copyStat.st_mtim};
+    if (!opened || updated.error() != QFileDevice::NoError || content.isEmpty() || content.size() != copyStat.st_size
+        || ::fchmod(lockFd, mode) != 0 || !writeFully(lockFd, content) || ::futimens(lockFd, copyTimes) != 0
+        || ::fsync(lockFd) != 0 || ::rename(lockName.constData(), indexName.constData()) != 0) {
+        error = tr("Could not update %1.").arg(indexPath);
+        return false;
+    }
+    published = true;
+    return true;
+}
+
+bool Git::excludeFileHere(const QString &path)
+{
+    if (rootMode) {
+        checkRootTrust(); // again: the folder or store may have changed since it was opened
+    }
+    if (!untrusted.isEmpty()) {
+        error = untrusted;
+        return false;
+    }
+    QString rulesPath;
+    QByteArray rule;
+    if (!exclusionRule(path, &rulesPath, &rule)) {
+        return false;
+    }
     const QFileInfo target(workTree + '/' + path);
-    const QString parent = target.absolutePath();
-    if (QFileInfo(parent).canonicalFilePath() != parent || (rootMode && !isTrustedPath(parent, trustUid))
-        || (!target.isSymLink() && !target.isFile())) {
+    if (!target.isSymLink() && !target.isFile()) {
         error = tr("Choose a file inside the protected folder.");
         return false;
     }
@@ -1116,93 +1384,309 @@ bool Git::excludeFileHere(const QString &path)
         error = tr("The file may belong to a separate Git project.");
         return false;
     }
-    const QStringList remove {QStringLiteral("rm"), QStringLiteral("--cached"), QStringLiteral("--ignore-unmatch")};
-    const QStringList fileArg {QStringLiteral("--"), path};
-    // Refuse to discard a separately staged version or an unresolved merge.
-    const CmdResult conflicts = git({QStringLiteral("ls-files"), QStringLiteral("-u"), QStringLiteral("-z"),
-                                     QStringLiteral("--"), path});
-    if (!conflicts.ok()) {
-        setError(conflicts);
-        return false;
-    }
-    if (!conflicts.out.isEmpty()) {
-        error = tr("Resolve the Git merge conflict for this file before excluding it.");
-        return false;
-    }
-    const CmdResult ready = git(remove + QStringList {QStringLiteral("--dry-run")} + fileArg);
-    if (!ready.ok()) {
-        setError(ready);
-        return false;
-    }
-
-    // An anchored literal rule in the file's own directory takes precedence over parent rules.
-    QByteArray rule("/");
-    for (const char c : name.toUtf8()) {
-        if (QByteArrayView("\\*?[] ").contains(c)) {
-            rule += '\\';
-        }
-        rule += c;
-    }
-    const QString rulesPath = parent + QStringLiteral("/.gitignore");
-    const QFileInfo rulesInfo(rulesPath);
-    if (rulesInfo.isSymLink() || (rulesInfo.exists() && (!rulesInfo.isFile()
-        || (rootMode && !isTrustedPath(rulesPath, trustUid))))) {
-        error = tr("%1 must be a regular, writable file.").arg(rulesPath);
-        return false;
-    }
-    // Append in place to preserve the file's permissions and any existing rules verbatim.
-    const int fd = ::open(QFile::encodeName(rulesPath).constData(),
-                          O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666);
-    if (fd < 0) {
-        error = tr("Could not open %1: %2").arg(rulesPath, QString::fromLocal8Bit(std::strerror(errno)));
-        return false;
-    }
+    // Everything that reads or changes the index happens under Git's own index lock, so the
+    // record describes exactly the entry that is removed
     QFile rules;
-    if (!rules.open(fd, QIODevice::ReadWrite | QIODevice::Append, QFileDevice::AutoCloseHandle)) {
-        ::close(fd);
-        error = rules.errorString();
-        return false;
-    }
-    struct stat st {};
-    if (::fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
-        error = tr("%1 must be a regular file with no other links.").arg(rulesPath);
-        return false;
-    }
-    // Read enough of the tail to recognize our last rule on a retry, with either line ending.
-    if (!rules.seek(std::max<qint64>(0, rules.size() - rule.size() - 4))) {
-        error = rules.errorString();
-        return false;
-    }
-    const QByteArray tail = rules.readAll();
-    if (rules.error() != QFileDevice::NoError) {
-        error = rules.errorString();
-        return false;
-    }
-    const QByteArray newline = tail.endsWith("\r\n") ? QByteArray("\r\n") : QByteArray("\n");
-    QByteArray last = tail;
-    if (last.endsWith(newline)) {
-        last.chop(newline.size());
-    }
-    if (last != rule && !last.endsWith('\n' + rule)) {
-        const QByteArray append = (!tail.isEmpty() && !tail.endsWith('\n') ? newline : QByteArray()) + rule + newline;
-        if (rules.write(append) != append.size() || !rules.flush()) {
+    ExclusionRecord record;
+    qint64 written = 0; // of record.appended, as far as it got
+    bool recordReplaced = false;
+    bool hadPrevious = false; // the previous record, kept aside until this one is done
+    const QByteArray recordName = QFile::encodeName(exclusionRecordPath());
+    const QByteArray previousName = recordName + ".previous-" + newAcquisition().mid(5).toLatin1(); // fresh
+    const bool excluded = withIndexLocked([&](const QString &index, bool *write) {
+        const QStringList remove {QStringLiteral("rm"), QStringLiteral("--cached"), QStringLiteral("--ignore-unmatch")};
+        const QStringList fileArg {QStringLiteral("--"), path};
+        // Refuse to discard a separately staged version or an unresolved merge.
+        const CmdResult conflicts = git({QStringLiteral("ls-files"), QStringLiteral("-u"), QStringLiteral("-z"),
+                                         QStringLiteral("--"), path},
+                                        {}, index);
+        if (!conflicts.ok()) {
+            setError(conflicts);
+            return false;
+        }
+        if (!conflicts.out.isEmpty()) {
+            error = tr("Resolve the Git merge conflict for this file before excluding it.");
+            return false;
+        }
+        const CmdResult ready = git(remove + QStringList {QStringLiteral("--dry-run")} + fileArg, {}, index);
+        if (!ready.ok()) {
+            setError(ready);
+            return false;
+        }
+        record.path = path;
+        const CmdResult staged = git({QStringLiteral("ls-files"), QStringLiteral("-s"), QStringLiteral("-z"),
+                                      QStringLiteral("--"), path},
+                                     {}, index);
+        if (!staged.ok()) {
+            setError(staged);
+            return false;
+        }
+        if (!staged.out.isEmpty()) {
+            const qsizetype tab = staged.out.indexOf('\t');
+            record.entry = staged.out.left(tab);
+            if (record.entry.startsWith("160000 ")) {
+                error = tr("Git tracks %1 as a separate project, so File Rewind leaves it as it is.").arg(path);
+                return false;
+            }
+            if (tab < 0 || staged.out.mid(tab + 1) != path.toUtf8() + '\0' || !validIndexEntry(record.entry)) {
+                error = tr("Git listed %1 in an unexpected way.").arg(path);
+                return false;
+            }
+            // Flags an index entry can't be given back with (intent to add, assume unchanged, skip
+            // worktree): such a file is left as it is
+            const CmdResult tags = git({QStringLiteral("ls-files"), QStringLiteral("-v"), QStringLiteral("-z"),
+                                        QStringLiteral("--"), path},
+                                       {}, index);
+            const QStringList changedArgs {QStringLiteral("diff"), QStringLiteral("--cached"), QStringLiteral("--raw"),
+                                           QStringLiteral("-z")};
+            const CmdResult visible = git(changedArgs + QStringList {QStringLiteral("--ita-visible-in-index"),
+                                                                     QStringLiteral("--"), path},
+                                          {}, index);
+            const CmdResult invisible = git(changedArgs + QStringList {QStringLiteral("--ita-invisible-in-index"),
+                                                                       QStringLiteral("--"), path},
+                                            {}, index);
+            for (const CmdResult &result : {tags, visible, invisible}) {
+                if (!result.ok()) {
+                    setError(result);
+                    return false;
+                }
+            }
+            if (!tags.out.startsWith("H ") || visible.out != invisible.out) {
+                error = tr("Git keeps special settings for this file in your project, so File Rewind leaves it as it is.");
+                return false;
+            }
+        }
+
+        if (!openRules(rulesPath, true, &rules, &record.created)) {
+            return false;
+        }
+        record.offset = rules.size();
+        if (record.offset > 0) {
+            record.created = false; // written to by someone else since it was created: theirs to keep
+        }
+        // Read enough of the tail to recognize our last rule on a retry, with either line ending.
+        if (!rules.seek(std::max<qint64>(0, record.offset - rule.size() - 4))) {
             error = rules.errorString();
             return false;
         }
+        const QByteArray tail = rules.readAll();
+        if (rules.error() != QFileDevice::NoError) {
+            error = rules.errorString();
+            return false;
+        }
+        const QByteArray newline = tail.endsWith("\r\n") ? QByteArray("\r\n") : QByteArray("\n");
+        QByteArray last = tail;
+        if (last.endsWith(newline)) {
+            last.chop(newline.size());
+        }
+        if (last != rule && !last.endsWith('\n' + rule)) {
+            record.appended = (!tail.isEmpty() && !tail.endsWith('\n') ? newline : QByteArray()) + rule + newline;
+        }
+
+        // Recorded before anything changes, so even a partial exclusion can be undone. It replaces the
+        // record of the previous exclusion only now, once this one is sure to go ahead.
+        QByteArray data;
+        QDataStream out(&data, QIODevice::WriteOnly);
+        out << exclusionMagic << record.path << record.entry << record.offset << record.appended << record.created;
+        // The previous record keeps its own file (and owner and mode) until this exclusion is done
+        struct stat existing {};
+        if (::lstat(recordName.constData(), &existing) == 0) {
+            // A file or a link (the entry itself is moved, never what it points to), never a folder
+            if (!(S_ISREG(existing.st_mode) || S_ISLNK(existing.st_mode))
+                || ::rename(recordName.constData(), previousName.constData()) != 0) {
+                error = tr("Could not write %1.").arg(QFile::decodeName(recordName));
+                return false;
+            }
+            hadPrevious = true;
+        } else if (errno != ENOENT) {
+            error = tr("Could not write %1.").arg(QFile::decodeName(recordName));
+            return false;
+        }
+        if (!replacePrivately(recordName, data)) {
+            error = tr("Could not write %1.").arg(QFile::decodeName(recordName));
+            return false;
+        }
+        recordReplaced = true;
+
+        // Written directly, counting what got there, so a failure takes back exactly that
+        const qint64 limit = testShortAppend >= 0 ? std::min<qint64>(testShortAppend, record.appended.size())
+                                                  : record.appended.size();
+        while (written < limit) {
+            const ssize_t count = ::write(rules.handle(), record.appended.constData() + written, size_t(limit - written));
+            if (count < 0 && errno == EINTR) {
+                continue;
+            }
+            if (count <= 0) {
+                error = tr("Could not write %1: %2").arg(rulesPath, QString::fromLocal8Bit(std::strerror(errno)));
+                return false;
+            }
+            written += count;
+        }
+        if (written < record.appended.size()) {
+            error = tr("Could not write %1.").arg(rulesPath);
+            return false;
+        }
+        const CmdResult ignored = git({QStringLiteral("--no-literal-pathspecs"), QStringLiteral("check-ignore"),
+                                       QStringLiteral("--no-index"), QStringLiteral("--"), QStringLiteral("./") + path});
+        if (!ignored.ok()) {
+            setError(ignored);
+            error = tr("Git could not apply the rule in %1.").arg(rulesPath) + '\n' + error;
+            return false;
+        }
+        const CmdResult removed = testFailExclusion ? CmdResult {} : git(remove + fileArg, {}, index);
+        if (!removed.ok()) {
+            setError(removed);
+            return false;
+        }
+        *write = !record.entry.isEmpty(); // an untracked file leaves the index as it is
+        return true;
+    });
+    if (excluded) {
+        if (hadPrevious) {
+            ::unlink(previousName.constData());
+        }
+        return true;
     }
-    const CmdResult ignored = git({QStringLiteral("--no-literal-pathspecs"), QStringLiteral("check-ignore"),
-                                   QStringLiteral("--no-index"), QStringLiteral("--"), QStringLiteral("./") + path});
-    if (!ignored.ok()) {
-        setError(ignored);
-        error = tr("Git could not apply the rule in %1.").arg(rulesPath) + '\n' + error;
+    // A failed exclusion takes back what it changed (also when the index could not be replaced),
+    // so a retry starts where this one did and the previous undo stays available
+    bool rulesBack = true;
+    if (written > 0 || record.created) {
+        rulesBack = rulesEndWith(rules, rulesPath, record.offset, record.appended.left(written))
+                    && dropAppended(rules, rulesPath, record.offset, record.created);
+        if (!rulesBack) {
+            error += '\n' + tr("The rule “%1” may still be in %2.").arg(QString::fromUtf8(rule), rulesPath);
+        }
+    }
+    if (!rulesBack) { // the record of this exclusion is what can still undo it
+        if (hadPrevious) {
+            ::unlink(previousName.constData());
+        }
+    } else if (hadPrevious) {
+        if (::rename(previousName.constData(), recordName.constData()) != 0) {
+            error += '\n' + tr("The previous exclusion can no longer be undone.");
+        }
+    } else if (recordReplaced) {
+        ::unlink(recordName.constData());
+    }
+    return false;
+}
+
+bool Git::undoExclusionHere(const QString &path)
+{
+    if (rootMode) {
+        checkRootTrust(); // again: the folder or store may have changed since it was opened
+    }
+    if (!untrusted.isEmpty()) {
+        error = untrusted;
         return false;
     }
-    const CmdResult removed = git(remove + fileArg);
-    if (!removed.ok()) {
-        setError(removed);
-        error = tr("The ignore rule was saved, but Git could not stop tracking the file.") + '\n' + error;
+    QString rulesPath;
+    QByteArray rule;
+    if (!exclusionRule(path, &rulesPath, &rule)) {
         return false;
     }
+    // Claimed first, so a finished undo has always used it up; any failure puts it back for a retry
+    const QByteArray recordName = QFile::encodeName(exclusionRecordPath());
+    const QByteArray claimed = recordName + ".claimed-" + newAcquisition().mid(5).toLatin1(); // fresh
+    const QString gone = tr("This exclusion can no longer be undone.");
+    if (::rename(recordName.constData(), claimed.constData()) != 0) {
+        error = gone;
+        return false;
+    }
+    auto unclaim = qScopeGuard([&recordName, &claimed] { ::rename(claimed.constData(), recordName.constData()); });
+    ExclusionRecord record;
+    {
+        const int fd = ::open(claimed.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat st {};
+        const bool own = fd >= 0 && ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::geteuid()
+                         && (st.st_mode & 077) == 0;
+        QFile file;
+        const bool read = own && file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle);
+        if (fd >= 0 && !read) {
+            ::close(fd);
+        }
+        QDataStream in(read ? file.readAll() : QByteArray());
+        QString magic;
+        in >> magic >> record.path >> record.entry >> record.offset >> record.appended >> record.created;
+        if (!read || in.status() != QDataStream::Ok || !in.atEnd() || magic != exclusionMagic || record.path != path
+            || (!record.entry.isEmpty() && !validIndexEntry(record.entry)) || record.offset < 0
+            || (record.created && record.offset != 0)) {
+            error = gone;
+            return false;
+        }
+    }
+
+    // The appended bytes must still end the same .gitignore: checked before anything changes, and
+    // again right before it is changed
+    const QFileInfo rulesInfo(rulesPath);
+    QFile rules;
+    const bool takeBack = !record.appended.isEmpty() && (rulesInfo.exists() || rulesInfo.isSymLink());
+    const QString changed = tr("%1 has changed since the file was excluded. To include the file again, remove the "
+                               "line “%2” from it and create a checkpoint of the whole folder.")
+                                .arg(rulesPath, QString::fromUtf8(rule));
+    if (takeBack && (!openRules(rulesPath, false, &rules) || !rulesEndWith(rules, rulesPath, record.offset, record.appended))) {
+        error = changed;
+        return false;
+    }
+
+    // The same index entry as before (not the file as it is now), unless it is staged again: under
+    // Git's own index lock, so no other Git process can stage anything in between, and --cacheinfo
+    // without --replace refuses to displace a file or folder staged since.
+    if (!record.entry.isEmpty()) {
+        const QList<QByteArray> fields = record.entry.split(' '); // mode, object, stage 0
+        const bool restored = withIndexLocked([&](const QString &index, bool *write) {
+            const CmdResult tracked = git({QStringLiteral("ls-files"), QStringLiteral("-z"), QStringLiteral("--cached"),
+                                           QStringLiteral("--"), path},
+                                          {}, index);
+            if (!tracked.ok()) {
+                setError(tracked);
+                return false;
+            }
+            if (tracked.out == path.toUtf8() + '\0') {
+                return true; // tracked again already
+            }
+            if (!tracked.out.isEmpty()) { // only entries inside it, as if it were a folder
+                error = tr("Something is staged inside “%1” in your project, so the file can't be tracked again. "
+                           "Unstage it and try again.")
+                            .arg(path);
+                return false;
+            }
+            // update-index accepts an object that is gone (e.g. a staged version pruned since)
+            const CmdResult type = git({QStringLiteral("cat-file"), QStringLiteral("-t"),
+                                        QString::fromLatin1(fields.at(1))});
+            if (!type.ok() || type.out != "blob\n") {
+                error = tr("Git no longer has the version of %1 that was staged, so the exclusion can't be undone.")
+                            .arg(path);
+                return false;
+            }
+            const CmdResult added = git({QStringLiteral("update-index"), QStringLiteral("--add"),
+                                         QStringLiteral("--cacheinfo"),
+                                         QString::fromLatin1(fields.at(0) + ',' + fields.at(1)) + ',' + path},
+                                        {}, index);
+            if (!added.ok()) {
+                setError(added);
+                return false;
+            }
+            *write = true;
+            return true;
+        });
+        if (!restored) {
+            return false;
+        }
+    }
+
+    if (takeBack) {
+        if (!rulesEndWith(rules, rulesPath, record.offset, record.appended)) { // checked again right before
+            error = changed;
+            return false;
+        }
+        if (!dropAppended(rules, rulesPath, record.offset, record.created)) {
+            error = tr("Could not remove the rule “%1” from %2.").arg(QString::fromUtf8(rule), rulesPath);
+            return false;
+        }
+    }
+    unclaim.dismiss();
+    ::unlink(claimed.constData()); // under its claimed name it is never read again
     return true;
 }
 

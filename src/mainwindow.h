@@ -178,6 +178,7 @@ private:
     void addRecentFolder(const QString &path);
     void showFailure(const QString &what);
     void showRestoreFailure(const QString &what);
+    void showExcluded(const QString &path); // with Undo
     void setBusy(bool on, bool blockWindow = true);
 };
 

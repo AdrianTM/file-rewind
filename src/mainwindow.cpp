@@ -1250,6 +1250,32 @@ void MainWindow::showFailure(const QString &what)
     box.exec();
 }
 
+void MainWindow::showExcluded(const QString &path)
+{
+    notification->showMessage(NotificationBar::Type::Success,
+                              tr("Excluded “%1” from future checkpoints.").arg(htmlEscape(path)), tr("Undo"),
+                              [this, path, folder = git.folder()] {
+                                  if (git.folder() != folder) {
+                                      return;
+                                  }
+                                  setBusy(true);
+                                  const bool undone = git.undoExclusion(path);
+                                  setBusy(false);
+                                  if (!undone) {
+                                      if (!git.lastAuthCancelled()) { // a cancelled password prompt changed nothing
+                                          showFailure(tr("The exclusion could not be undone."));
+                                          refresh(); // a partial undo shows as it is
+                                      }
+                                      showExcluded(path); // the undo can be tried again
+                                      return;
+                                  }
+                                  refresh();
+                                  notification->showMessage(
+                                      NotificationBar::Type::Success,
+                                      tr("“%1” is included in checkpoints again.").arg(htmlEscape(path)));
+                              });
+}
+
 void MainWindow::showRestoreFailure(const QString &what)
 {
     const bool cancelled = git.lastAuthCancelled();
@@ -2094,8 +2120,7 @@ void MainWindow::changesContextMenu(const QPoint &pos)
                 return;
             }
             refresh();
-            notification->showMessage(NotificationBar::Type::Success,
-                                      tr("Excluded “%1” from future checkpoints.").arg(htmlEscape(path)));
+            showExcluded(path);
         });
         menu.addSeparator();
     }

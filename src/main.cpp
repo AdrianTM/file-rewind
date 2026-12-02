@@ -112,8 +112,10 @@ int internalMetadata(const QStringList &args)
                              // whole: no paths; files: at least one
                              && ((args.at(6) == QLatin1String("whole") && args.size() == 7)
                                  || (args.at(6) == QLatin1String("files") && args.size() > 7));
+    // exclude|unexclude STORE FOLDER PATH (an undo reads what to take back from the store)
     const bool exclude = step == QLatin1String("exclude") && args.size() == 4;
-    if (!record && !restoreStep && !exclude) {
+    const bool unexclude = step == QLatin1String("unexclude") && args.size() == 4;
+    if (!record && !restoreStep && !exclude && !unexclude) {
         qWarning("usage");
         return 3;
     }
@@ -131,6 +133,8 @@ int internalMetadata(const QStringList &args)
     bool ok = false;
     if (exclude) {
         ok = git.excludeFileHere(args.at(3));
+    } else if (unexclude) {
+        ok = git.undoExclusionHere(args.at(3));
     } else if (record) {
         ok = git.recordMetadataHere(args.mid(3));
     } else {

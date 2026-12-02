@@ -82,6 +82,7 @@ struct FileVersion {
 //   /var/lib/file-rewind/<name>-<hash>.git         (system folders, run through pkexec)
 // Folders that already contain a .git directory (made by older versions of
 // this program, or a Git project) use that repository and its current branch.
+class QFile;
 class TestGit;
 
 class Git
@@ -137,6 +138,7 @@ public:
     bool readCheckpoints(QList<Checkpoint> &list); // empty on success means there is no history
     [[nodiscard]] ChangeScan changesSince(const QString &id, bool forNextCheckpoint = false);
     bool excludeFile(const QString &path);
+    bool undoExclusion(const QString &path); // only the latest exclusion, while nothing it changed has changed since
     [[nodiscard]] QString diff(const QString &id, const QStringList &files, bool *ok = nullptr);
     [[nodiscard]] QList<FileVersion> fileHistory(const QString &path); // newest first
     [[nodiscard]] QStringList filesEverSaved(); // every path that appears in any checkpoint
@@ -164,8 +166,11 @@ public:
     static void setActAsRootForTesting(int uid);      // behave as root (system store), trusting uid
     static void setFailMetadataForTesting(bool on);   // make applying metadata fail
     static void setFailRecordForTesting(bool on);     // make recording metadata fail
+    static void setFailExclusionForTesting(bool on);  // make an exclusion fail at its last step
+    static void setShortAppendForTesting(int bytes);  // append only this much of a rule, then fail (-1: off)
     // Used as root for the helper: metadata derived from the trusted store and the folder only
     bool excludeFileHere(const QString &path);
+    bool undoExclusionHere(const QString &path);
     bool recordMetadataHere(const QStringList &selection);
     bool applyMetadataHere(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole);
     bool checkPrivateCreationHere(const QString &targetId, const QString &safetyId, const QStringList &files,
@@ -194,6 +199,10 @@ public:
 
 private:
     friend class ::TestGit; // takes and gives up the lock around single restore steps
+    bool exclusionRule(const QString &path, QString *rulesPath, QByteArray *rule);
+    bool openRules(const QString &rulesPath, bool append, QFile *rules, bool *created = nullptr);
+    [[nodiscard]] QString exclusionRecordPath() const;
+    bool withIndexLocked(const std::function<bool(const QString &index, bool *write)> &change);
     QString workTree;
     QString repoDir;
     Storage storageMode {Storage::Central};

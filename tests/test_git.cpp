@@ -19,6 +19,7 @@
 #include <QtTest>
 
 #include <algorithm>
+#include <ctime>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -1645,6 +1646,8 @@ esac
         Git::setRootTrustCheckForTesting(-1);
         Git::setLockHolderForTesting({});
         Git::setFailRecordForTesting(false);
+        Git::setFailExclusionForTesting(false);
+        Git::setShortAppendForTesting(-1);
         Git::setFailMetadataForTesting(false);
         Cmd::setHelperForTesting({});
         Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
@@ -2602,6 +2605,9 @@ esac
         QTest::newRow("writing notes directly") << QStringList {"git", "STORE", "FOLDER", "notes", "--ref=file-rewind-meta",
                                                                 "add", "-f", "-C", "HEX", "HEX"};
         QTest::newRow("hash-object") << QStringList {"git", "STORE", "FOLDER", "hash-object", "-w", "--stdin"};
+        QTest::newRow("exclude outside") << QStringList {"exclude-file", "STORE", "FOLDER", "../x"};
+        QTest::newRow("undo exclusion outside") << QStringList {"unexclude-file", "STORE", "FOLDER", "../x"};
+        QTest::newRow("undo exclusion with a claim") << QStringList {"unexclude-file", "STORE", "FOLDER", "11s", "a.txt"};
     }
     void helperMetadataOperationsRefuseBadArguments()
     {
@@ -2960,6 +2966,348 @@ esac
         QCOMPARE(tree->topLevelItemCount(), 1);
         QCOMPARE(tree->topLevelItem(0)->text(0), QString(".gitignore"));
         QCOMPARE(readFile(dir.filePath("new")), QByteArray("keep locally"));
+
+        QPushButton *undo = nullptr;
+        for (auto *button : window.findChildren<QPushButton *>()) {
+            if (button->text() == "Undo" && button->isVisible()) {
+                undo = button;
+            }
+        }
+        QVERIFY(undo);
+        undo->click();
+        QVERIFY(!QFileInfo::exists(dir.filePath(".gitignore")));
+        QCOMPARE(tree->topLevelItemCount(), 1);
+        QCOMPARE(tree->topLevelItem(0)->text(0), QString("new"));
+    }
+
+    void undoExclusion_data()
+    {
+        QTest::addColumn<QString>("store");
+        QTest::newRow("central") << QString("central");
+        QTest::newRow("git project") << QString("project");
+        QTest::newRow("system folder") << QString("system");
+    }
+
+    void undoExclusion()
+    {
+        QFETCH(QString, store);
+        QTemporaryDir dir, helperRoot;
+        if (store == "system" && !useHelper(helperRoot)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        if (store == "project") {
+            initRepo(dir.path());
+        }
+        auto listed = [](const ChangeScan &scan, const QString &path) {
+            return std::any_of(scan.changes.cbegin(), scan.changes.cend(),
+                               [&path](const FileChange &change) { return change.path == path; });
+        };
+        QVERIFY(QDir().mkdir(dir.filePath("sub")));
+        const QString rules = dir.filePath("sub/.gitignore");
+        writeFile(dir.filePath("sub/saved"), "saved");
+        writeFile(dir.filePath("sub/staged"), "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("base"), Git::Result::Created);
+        const QString base = git.checkpoints().first().id;
+        writeFile(dir.filePath("sub/saved"), "changed");
+
+        // A tracked file: the rule created .gitignore, and the undo removes both again. The undo
+        // record never goes through a link.
+        QTemporaryDir outside;
+        writeFile(outside.filePath("target"), "untouched");
+        const QString record = git.gitDir() + "/file-rewind-exclusion";
+        QVERIFY(QFile::link(outside.filePath("target"), record));
+        QVERIFY2(git.excludeFile("sub/saved"), qPrintable(git.lastError()));
+        QCOMPARE(readFile(outside.filePath("target")), QByteArray("untouched"));
+        QVERIFY(QFileInfo(record).isFile() && !QFileInfo(record).isSymLink());
+        QCOMPARE(git.changesSince(base, true).pendingExclusions, QStringList {"sub/saved"});
+
+        // Another Git process holding the index: nothing changes, and the undo can be tried again
+        const QString indexLock = git.gitDir() + "/index.lock";
+        writeFile(indexLock, "");
+        QVERIFY(!git.undoExclusion("sub/saved"));
+        QVERIFY2(git.lastError().contains("busy"), qPrintable(git.lastError()));
+        QVERIFY(QFileInfo::exists(indexLock));
+        QCOMPARE(readFile(rules), QByteArray("/saved\n"));
+        QCOMPARE(git.changesSince(base, true).pendingExclusions, QStringList {"sub/saved"});
+        QVERIFY(QFile::remove(indexLock));
+        writeFile(dir.filePath("other"), "other");
+        writeFile(indexLock, "");
+        QVERIFY(!git.excludeFile("other"));
+        QVERIFY(git.lastError().contains("busy"));
+        QVERIFY(!QFileInfo::exists(dir.filePath(".gitignore")));
+        QVERIFY(QFile::remove(indexLock));
+        QVERIFY(QFile::remove(dir.filePath("other")));
+        QVERIFY(!git.undoExclusion("sub/staged")); // only the latest exclusion, of that file
+        QVERIFY2(git.undoExclusion("sub/saved"), qPrintable(git.lastError()));
+        QVERIFY(!QFileInfo::exists(rules));
+        ChangeScan scan = git.changesSince(base, true);
+        QVERIFY(scan.pendingExclusions.isEmpty());
+        QVERIFY(listed(scan, "sub/saved"));
+        QVERIFY(!git.undoExclusion("sub/saved")); // used up
+        if (store == "project") {
+            QCOMPARE(runGit(dir.path(), {"show", ":sub/saved"}), QByteArray("saved"));
+        }
+
+        // A new file next to existing rules without a final newline: they come back byte for byte
+        writeFile(dir.filePath(".gitignore"), "# mine\r\n!keep");
+        writeFile(dir.filePath("new"), "new file");
+        QVERIFY2(git.excludeFile("new"), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("# mine\r\n!keep\n/new\n"));
+        QVERIFY(!listed(git.changesSince(base, true), "new"));
+        QVERIFY2(git.undoExclusion("new"), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("# mine\r\n!keep"));
+        QVERIFY(listed(git.changesSince(base, true), "new"));
+
+        // Rules edited since: nothing is changed, and the undo can be tried again once they are back
+        QVERIFY2(git.excludeFile("new"), qPrintable(git.lastError()));
+        writeFile(dir.filePath(".gitignore"), "# mine\r\n!keep\n/new\n!new\n/new\n");
+        QVERIFY(!git.undoExclusion("new"));
+        QVERIFY(git.lastError().contains(".gitignore"));
+        QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("# mine\r\n!keep\n/new\n!new\n/new\n"));
+        writeFile(dir.filePath(".gitignore"), "# mine\r\n!keep\n/new\n");
+        QVERIFY2(git.undoExclusion("new"), qPrintable(git.lastError()));
+        QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("# mine\r\n!keep"));
+
+        // Undone after a checkpoint of the whole folder has recorded the removal
+        QVERIFY2(git.excludeFile("sub/saved"), qPrintable(git.lastError()));
+        QCOMPARE(git.createCheckpoint("all"), Git::Result::Created);
+        bool ok = true;
+        QVERIFY(git.fileContent(git.checkpoints().first().id, "sub/saved", &ok).isEmpty());
+        QVERIFY(!ok);
+        QVERIFY2(git.undoExclusion("sub/saved"), qPrintable(git.lastError()));
+        QVERIFY(!QFileInfo::exists(rules));
+        QCOMPARE(git.createCheckpoint("again"), Git::Result::Created);
+        QCOMPARE(git.fileContent(git.checkpoints().first().id, "sub/saved"), QByteArray("changed"));
+
+        if (store == "project") {
+            // The version staged in the user's project is staged again, not later edits
+            writeFile(dir.filePath("sub/staged"), "staged");
+            runGit(dir.path(), {"add", "--", "sub/staged"});
+            QVERIFY2(git.excludeFile("sub/staged"), qPrintable(git.lastError()));
+            writeFile(dir.filePath("sub/staged"), "edited later");
+            QVERIFY2(git.undoExclusion("sub/staged"), qPrintable(git.lastError()));
+            QCOMPARE(runGit(dir.path(), {"show", ":sub/staged"}), QByteArray("staged"));
+            QCOMPARE(readFile(dir.filePath("sub/staged")), QByteArray("edited later"));
+
+            // Something staged where the file was since is never displaced
+            runGit(dir.path(), {"add", "--", "sub/staged"});
+            QVERIFY2(git.excludeFile("sub/staged"), qPrintable(git.lastError()));
+            runGit(dir.path(), {"rm", "-q", "-r", "--cached", "--", "sub"});
+            const QByteArray blob = runGit(dir.path(), {"hash-object", "-w", "--", "new"}).trimmed();
+            runGit(dir.path(), {"update-index", "--add", "--cacheinfo", "100644," + QString::fromLatin1(blob) + ",sub"});
+            const QByteArray index = runGit(dir.path(), {"ls-files", "-s"});
+            QVERIFY(index.contains("\tsub\n"));
+            QVERIFY(!git.undoExclusion("sub/staged"));
+            QCOMPARE(runGit(dir.path(), {"ls-files", "-s"}), index);
+            QCOMPARE(readFile(rules), QByteArray("/staged\n")); // and the undo is still there to retry
+            runGit(dir.path(), {"rm", "-q", "--cached", "--", "sub"});
+            QVERIFY2(git.undoExclusion("sub/staged"), qPrintable(git.lastError()));
+            QVERIFY(!QFileInfo::exists(rules));
+            runGit(dir.path(), {"add", "--", "sub"});
+
+            // An unrelated same-size edit that only the index's timestamp reveals stays visible
+            runGit(dir.path(), {"config", "core.trustctime", "false"});
+            writeFile(dir.filePath("racy"), "1111");
+            writeFile(dir.filePath("sub/plain"), "plain");
+            const struct timespec past[2] = {{std::time(nullptr) - 3600, 0}, {std::time(nullptr) - 3600, 0}};
+            auto backdate = [&past](const QString &file) {
+                return ::utimensat(AT_FDCWD, QFile::encodeName(file).constData(), past, 0) == 0;
+            };
+            QVERIFY(backdate(dir.filePath("racy")));
+            runGit(dir.path(), {"add", "--", "racy", "sub/plain"});
+            QVERIFY(backdate(dir.filePath(".git/index")));
+            writeFile(dir.filePath("racy"), "2222");
+            QVERIFY(backdate(dir.filePath("racy")));
+            QCOMPARE(runGit(dir.path(), {"diff-files", "--name-only"}), QByteArray("racy\n"));
+            QVERIFY2(git.excludeFile("sub/plain"), qPrintable(git.lastError()));
+            QCOMPARE(runGit(dir.path(), {"diff-files", "--name-only"}), QByteArray("racy\n"));
+            QVERIFY2(git.undoExclusion("sub/plain"), qPrintable(git.lastError()));
+
+            // A separate project's entry (a gitlink) is never excluded
+            const QString head = QString::fromLatin1(runGit(dir.path(), {"rev-parse", "HEAD"}).trimmed());
+            writeFile(dir.filePath("sub/link"), "a file where Git has a project");
+            runGit(dir.path(), {"update-index", "--add", "--cacheinfo", "160000," + head + ",sub/link"});
+            QVERIFY(!git.excludeFile("sub/link"));
+            QVERIFY(!QFileInfo::exists(rules));
+            QCOMPARE(runGit(dir.path(), {"ls-files", "-s", "--", "sub/link"}).left(7), QByteArray("160000 "));
+            runGit(dir.path(), {"rm", "-q", "--cached", "--", "sub/link"});
+            QVERIFY(QFile::remove(dir.filePath("sub/link")));
+
+            // Something staged inside the file's name (as if it were a folder): refused, kept for a retry
+            runGit(dir.path(), {"add", "--", "sub/staged"});
+            QVERIFY2(git.excludeFile("sub/staged"), qPrintable(git.lastError()));
+            runGit(dir.path(), {"update-index", "--add", "--cacheinfo",
+                                "100644," + QString::fromLatin1(blob) + ",sub/staged/child"});
+            QVERIFY(!git.undoExclusion("sub/staged"));
+            QVERIFY2(git.lastError().contains("inside"), qPrintable(git.lastError()));
+            QCOMPARE(readFile(rules), QByteArray("/staged\n"));
+            runGit(dir.path(), {"rm", "-q", "--cached", "--", "sub/staged/child"});
+
+            // The index keeps its permissions, and an alternate index in the environment is never used
+            QVERIFY(QFile::setPermissions(dir.filePath(".git/index"), QFileDevice::ReadOwner | QFileDevice::WriteOwner
+                                                                       | QFileDevice::ReadGroup | QFileDevice::WriteGroup));
+            QTemporaryDir elsewhere;
+            const QString alternate = elsewhere.filePath("index");
+            qputenv("GIT_INDEX_FILE", QFile::encodeName(alternate));
+            const bool undone = git.undoExclusion("sub/staged");
+            qunsetenv("GIT_INDEX_FILE");
+            QVERIFY2(undone, qPrintable(git.lastError()));
+            QVERIFY(!QFileInfo::exists(alternate));
+            QCOMPARE(runGit(dir.path(), {"ls-files", "--", "sub/staged"}), QByteArray("sub/staged\n"));
+            QVERIFY(QFileInfo(dir.filePath(".git/index")).permissions().testFlag(QFileDevice::WriteGroup));
+
+            // Git's special index flags can't be given back, so such files are left alone, and the
+            // undo of the exclusion before stays available
+            writeFile(dir.filePath("sub/committed"), "committed");
+            runGit(dir.path(), {"add", "--", "sub/committed"});
+            runGit(dir.path(), {"commit", "-q", "-m", "committed"});
+            runGit(dir.path(), {"rm", "-q", "--cached", "--", "sub/committed"});
+            runGit(dir.path(), {"add", "-N", "--", "sub/committed"});
+            writeFile(dir.filePath("sub/planned"), "content");
+            runGit(dir.path(), {"add", "-N", "--", "sub/planned"});
+            runGit(dir.path(), {"update-index", "--assume-unchanged", "--", "sub/saved"});
+            QVERIFY2(git.excludeFile("sub/staged"), qPrintable(git.lastError()));
+            for (const QString &file : {QString("sub/committed"), QString("sub/planned"), QString("sub/saved")}) {
+                QVERIFY(!git.excludeFile(file));
+                QVERIFY2(git.lastError().contains("special"), qPrintable(file + ": " + git.lastError()));
+            }
+            QCOMPARE(readFile(rules), QByteArray("/staged\n"));
+            QCOMPARE(runGit(dir.path(), {"ls-files", "--", "sub/committed", "sub/planned", "sub/saved"}),
+                     QByteArray("sub/committed\nsub/planned\nsub/saved\n"));
+            QVERIFY2(git.undoExclusion("sub/staged"), qPrintable(git.lastError()));
+            QVERIFY(!QFileInfo::exists(rules));
+
+            // A staged version that Git no longer has: nothing changes and the undo stays available
+            writeFile(dir.filePath("sub/staged"), "only ever staged");
+            runGit(dir.path(), {"add", "--", "sub/staged"});
+            const QString object = QString::fromLatin1(runGit(dir.path(), {"rev-parse", ":sub/staged"}).trimmed());
+            QVERIFY2(git.excludeFile("sub/staged"), qPrintable(git.lastError()));
+            const QString loose = dir.filePath(".git/objects/" + object.left(2) + "/" + object.mid(2));
+            QVERIFY(QFile::setPermissions(loose, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+            QVERIFY(QFile::remove(loose));
+            QVERIFY(!git.undoExclusion("sub/staged"));
+            QVERIFY(git.lastError().contains("no longer has"));
+            QCOMPARE(runGit(dir.path(), {"ls-files", "--", "sub/staged"}), QByteArray());
+            QCOMPARE(readFile(rules), QByteArray("/staged\n"));
+            runGit(dir.path(), {"hash-object", "-w", "--", "sub/staged"});
+            QVERIFY2(git.undoExclusion("sub/staged"), qPrintable(git.lastError()));
+            QCOMPARE(runGit(dir.path(), {"show", ":sub/staged"}), QByteArray("only ever staged"));
+
+            // Staged again since, and the old version pruned: the undo needs only to remove the rule
+            writeFile(dir.filePath("sub/staged"), "another staged version");
+            runGit(dir.path(), {"add", "--", "sub/staged"});
+            const QString older = QString::fromLatin1(runGit(dir.path(), {"rev-parse", ":sub/staged"}).trimmed());
+            QVERIFY2(git.excludeFile("sub/staged"), qPrintable(git.lastError()));
+            writeFile(dir.filePath("sub/staged"), "newest staged version");
+            runGit(dir.path(), {"add", "-f", "--", "sub/staged"});
+            const QString olderLoose = dir.filePath(".git/objects/" + older.left(2) + "/" + older.mid(2));
+            QVERIFY(QFile::setPermissions(olderLoose, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+            QVERIFY(QFile::remove(olderLoose));
+            QVERIFY2(git.undoExclusion("sub/staged"), qPrintable(git.lastError()));
+            QVERIFY(!QFileInfo::exists(rules));
+            QCOMPARE(runGit(dir.path(), {"show", ":sub/staged"}), QByteArray("newest staged version"));
+        }
+
+        // Files in the store that happen to have likely names are left alone
+        const QString recordPath = git.gitDir() + "/file-rewind-exclusion";
+        const QStringList bystanders {git.gitDir() + "/file-rewind-index", recordPath + ".previous",
+                                      recordPath + ".claimed"};
+        for (const QString &bystander : bystanders) {
+            writeFile(bystander, "not ours");
+        }
+        writeFile(dir.filePath("sub/second"), "second");
+        QVERIFY2(git.excludeFile("sub/second"), qPrintable(git.lastError()));
+        QVERIFY2(git.excludeFile("sub/staged"), qPrintable(git.lastError())); // the previous record moves aside
+        QVERIFY2(git.undoExclusion("sub/staged"), qPrintable(git.lastError()));
+        QCOMPARE(readFile(rules), QByteArray("/second\n"));
+        for (const QString &bystander : bystanders) {
+            QCOMPARE(readFile(bystander), QByteArray("not ours"));
+            QVERIFY(QFile::remove(bystander));
+        }
+        QVERIFY(QFile::remove(rules));
+        QVERIFY(QFile::remove(dir.filePath("sub/second")));
+        // ...and only a regular file is ever taken for the record
+        QVERIFY(QDir().mkdir(recordPath));
+        QVERIFY(!git.excludeFile("sub/staged"));
+        QVERIFY(QFileInfo(recordPath).isDir());
+        QVERIFY(!QFileInfo::exists(rules));
+        QVERIFY(QDir().rmdir(recordPath));
+
+        if (store != "system") { // the failure is made in this process, not in the helper's
+            // A failed exclusion takes back what it changed, and the undo before stays available
+            QVERIFY2(git.excludeFile("new"), qPrintable(git.lastError()));
+            writeFile(dir.filePath("sub/failing"), "f");
+            runGit(dir.path(), {"add", "--", "sub/failing"});
+            Git::setFailExclusionForTesting(true);
+            QVERIFY(!git.excludeFile("sub/failing"));
+            Git::setFailExclusionForTesting(false);
+            QVERIFY(!QFileInfo::exists(rules));
+            QVERIFY2(git.undoExclusion("new"), qPrintable(git.lastError()));
+            QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("# mine\r\n!keep"));
+            QVERIFY2(git.excludeFile("sub/failing"), qPrintable(git.lastError()));
+            QCOMPARE(readFile(rules), QByteArray("/failing\n"));
+            QVERIFY2(git.undoExclusion("sub/failing"), qPrintable(git.lastError()));
+            QVERIFY(!QFileInfo::exists(rules));
+
+            // A rule only partly written is taken back exactly, and the previous record keeps its
+            // own file (even one this process could not read)
+            QVERIFY2(git.excludeFile("new"), qPrintable(git.lastError()));
+            const QString record = git.gitDir() + "/file-rewind-exclusion";
+            const QByteArray saved = readFile(record);
+            QVERIFY(QFile::setPermissions(record, {}));
+            writeFile(dir.filePath("other"), "other");
+            Git::setShortAppendForTesting(2);
+            QVERIFY(!git.excludeFile("other"));
+            Git::setShortAppendForTesting(-1);
+            QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("# mine\r\n!keep\n/new\n"));
+            QCOMPARE(QFileInfo(record).permissions(), QFileDevice::Permissions());
+            QVERIFY(QFile::setPermissions(record, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+            QCOMPARE(readFile(record), saved);
+            QVERIFY2(git.undoExclusion("new"), qPrintable(git.lastError()));
+            QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("# mine\r\n!keep"));
+            QVERIFY2(git.excludeFile("other"), qPrintable(git.lastError()));
+            QVERIFY2(git.undoExclusion("other"), qPrintable(git.lastError()));
+            QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("# mine\r\n!keep"));
+            QVERIFY(QFile::remove(dir.filePath("other")));
+        }
+
+        // A same-length edit at the end of the rules is noticed too
+        QVERIFY2(git.excludeFile("new"), qPrintable(git.lastError()));
+        writeFile(dir.filePath(".gitignore"), "# mine\r\n!keep\n/wen\n");
+        QVERIFY(!git.undoExclusion("new"));
+        QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("# mine\r\n!keep\n/wen\n"));
+        // Nothing is left behind in the store but the record of the exclusion not undone
+        QCOMPARE(QDir(git.gitDir()).entryList({"file-rewind-*", "*.lock", "*.claimed", "*.new-*"},
+                                              QDir::Files | QDir::Hidden | QDir::System),
+                 QStringList {"file-rewind-exclusion"});
+        QCOMPARE(readFile(dir.filePath("sub/saved")), QByteArray("changed"));
+    }
+
+    // Running as root, an undo rechecks the store before it reads or changes anything
+    void rootUndoExclusionRechecksTrust()
+    {
+        QTemporaryDir dir;
+        initRepo(dir.path());
+        writeFile(dir.filePath("a.txt"), "v1");
+        Git::setRootTrustCheckForTesting(int(getuid()));
+        Git git(dir.path());
+        QCOMPARE(git.untrustedReason(), QString());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        writeFile(dir.filePath("new"), "new file");
+        QVERIFY2(git.excludeFile("new"), qPrintable(git.lastError()));
+        const QString record = git.gitDir() + "/file-rewind-exclusion";
+        QVERIFY(QFileInfo::exists(record));
+        const auto privateMode = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner;
+        QVERIFY(QFile::setPermissions(dir.path(), privateMode | QFileDevice::WriteGroup | QFileDevice::ExeGroup));
+        QVERIFY(!git.undoExclusion("new"));
+        QVERIFY(git.lastError().contains("other users"));
+        QFile::setPermissions(dir.path(), privateMode);
+        QVERIFY(QFileInfo::exists(record));
+        QCOMPARE(readFile(dir.filePath(".gitignore")), QByteArray("/new\n"));
+        QVERIFY2(git.undoExclusion("new"), qPrintable(git.lastError()));
+        QVERIFY(!QFileInfo::exists(dir.filePath(".gitignore")));
+        QVERIFY(!QFileInfo::exists(record));
     }
 
     void recreatedFileIsComparedWithSelectedCheckpoint_data()
