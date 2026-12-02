@@ -147,8 +147,12 @@ void TimelineDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
     initStyleOption(&opt, index);
     const QWidget *widget = opt.widget;
     QStyle *style = widget ? widget->style() : QApplication::style();
-    const QPalette &pal = opt.palette;
     const auto type = TimelineType(index.data(TimelineRole::Type).toInt());
+    if (type == TimelineType::Header && widget) {
+        // Headings skip keyboard focus, but use the same palette group as the timeline itself.
+        opt.palette.setCurrentColorGroup(widget->palette().currentColorGroup());
+    }
+    const QPalette &pal = opt.palette;
     const bool selected = opt.state & QStyle::State_Selected;
     const QRect rect = opt.rect;
 

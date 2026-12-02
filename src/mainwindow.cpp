@@ -898,7 +898,7 @@ void MainWindow::populateTimeline(const QString &selectId)
         if (heading != lastHeading) {
             auto *item = new QListWidgetItem(heading, timeline);
             item->setData(TimelineRole::Type, int(TimelineType::Header));
-            item->setFlags(Qt::ItemIsEnabled);
+            item->setFlags(Qt::NoItemFlags); // keyboard navigation skips headings
             lastHeading = heading;
         }
         auto *item = new QListWidgetItem(Git::displayLabel(checkpoint), timeline);

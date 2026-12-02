@@ -364,6 +364,49 @@ private slots:
         QVERIFY(!window.pushRestoreFiles->isEnabled());
     }
 
+    void timelineArrowKeysSkipHeadings()
+    {
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QTemporaryDir dir;
+        Git git(dir.path());
+        writeFile(dir.filePath("notes"), "old");
+        {
+            const auto lastYear = QDateTime::currentDateTime().addYears(-1);
+            const EnvOverride earlier("GIT_AUTHOR_DATE", lastYear.toString(Qt::ISODate).toLatin1());
+            QCOMPARE(git.createCheckpoint("earlier"), Git::Result::Created);
+        }
+        writeFile(dir.filePath("notes"), "new");
+        QCOMPARE(git.createCheckpoint("latest"), Git::Result::Created);
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", dir.path()});
+        MainWindow window(parser);
+        window.show();
+        QListWidget *timeline = window.timeline;
+        timeline->setFocus();
+        QCOMPARE(timeline->count(), 5); // Now, heading, latest, heading, earlier
+        QVERIFY(window.nowSelected());
+        QTest::keyClick(timeline, Qt::Key_Down);
+        QCOMPARE(timeline->currentRow(), 2);
+        QTest::keyClick(timeline, Qt::Key_Down);
+        QCOMPARE(timeline->currentRow(), 4);
+        QTest::keyClick(timeline, Qt::Key_Up);
+        QCOMPARE(timeline->currentRow(), 2);
+        QTest::keyClick(timeline, Qt::Key_Up);
+        QVERIFY(window.nowSelected());
+
+        // Skipping a heading must not dim its label or break the colour of the timeline line.
+        QPalette palette = timeline->palette();
+        palette.setColor(QPalette::Disabled, QPalette::Text, Qt::red);
+        timeline->setPalette(palette);
+        auto *heading = timeline->item(1);
+        const QRect rect = timeline->visualItemRect(heading);
+        QVERIFY(rect.isValid());
+        const QImage rendered = timeline->viewport()->grab(rect).toImage();
+        heading->setFlags(Qt::ItemIsEnabled);
+        QCOMPARE(rendered, timeline->viewport()->grab(rect).toImage());
+    }
+
     void historyReadFailureDisablesFirstCheckpoint_data()
     {
         QTest::addColumn<bool>("throughHelper");
