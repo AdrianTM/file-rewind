@@ -3614,6 +3614,37 @@ esac
         QCOMPARE(readFile(dir.path() + "/outer/notes"), QByteArray("old"));
     }
 
+    void restoreBesideUnbornProjects_data()
+    {
+        QTest::addColumn<bool>("throughHelper");
+        QTest::newRow("personal folder") << false;
+        QTest::newRow("system folder") << true;
+    }
+
+    void restoreBesideUnbornProjects()
+    {
+        QFETCH(bool, throughHelper);
+        QTemporaryDir dir, helperRoot;
+        if (throughHelper && !useHelper(helperRoot)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        writeFile(dir.filePath("fresh1"), "old");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("base"), Git::Result::Created);
+        const Checkpoint base = git.checkpoints().first();
+        for (const QString &name : {QStringLiteral("fresh[1]"), QStringLiteral("other")}) {
+            QVERIFY(QDir().mkdir(dir.filePath(name)));
+            runGit(dir.filePath(name), {"init", "-q"});
+            writeFile(dir.filePath(name + "/notes"), "project data");
+        }
+        writeFile(dir.filePath("fresh1"), "unsaved");
+        QString safety;
+        QVERIFY2(git.restoreFiles(base, {"fresh1"}, &safety), qPrintable(git.lastError()));
+        QCOMPARE(git.fileContent(safety, "fresh1"), QByteArray("unsaved"));
+        QCOMPARE(readFile(dir.filePath("fresh1")), QByteArray("old"));
+        QCOMPARE(readFile(dir.filePath("fresh[1]/notes")), QByteArray("project data"));
+    }
+
     // The safety checkpoint before a restore never changes what is staged, even when it fails
     void failedSafetyCheckpointKeepsTheIndex()
     {

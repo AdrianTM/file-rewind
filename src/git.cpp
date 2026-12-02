@@ -1726,6 +1726,44 @@ Git::Result Git::createCheckpoint(const QString &label, Checkpoint::Kind kind, c
     return result;
 }
 
+// A strict add aborts the entire index update at the first untracked project without a
+// commit. Retry only for that exact error, and only for a project found under our lock.
+CmdResult Git::stageSafetyCheckpoint()
+{
+    const QStringList add {QStringLiteral("add"), QStringLiteral("-A"), QStringLiteral("--no-ignore-errors"),
+                           QStringLiteral("--")};
+    CmdResult result = git(add + QStringList {QStringLiteral(".")});
+    if (result.exitCode != 128 || result.authCancelled || excludedProjects.isEmpty()) {
+        return result;
+    }
+    const CmdResult others = git({QStringLiteral("ls-files"), QStringLiteral("-z"), QStringLiteral("--others"),
+                                  QStringLiteral("--exclude-standard")});
+    if (!others.ok()) {
+        return others;
+    }
+    const QByteArrayList untracked = others.out.split('\0');
+    QStringList retry {QStringLiteral("--no-literal-pathspecs")};
+    retry += add;
+    retry << QStringLiteral(":(literal).");
+    while (result.exitCode == 128 && !result.authCancelled) {
+        const auto root = std::find_if(excludedProjects.cbegin(), excludedProjects.cend(), [&](const QString &path) {
+            const QByteArray name = path.toUtf8() + '/';
+            return result.err == "error: '" + name + "' does not have a commit checked out\nfatal: adding files failed\n"
+                   && untracked.contains(name);
+        });
+        if (root == excludedProjects.cend()) {
+            break;
+        }
+        const QString exclude = QStringLiteral(":(exclude,literal)") + *root;
+        if (retry.contains(exclude)) {
+            break;
+        }
+        retry << exclude;
+        result = git(retry);
+    }
+    return result;
+}
+
 Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, const QStringList &files)
 {
     error = folderEligibilityError(workTree);
@@ -1868,12 +1906,13 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
     }
 
     // A safety checkpoint must be complete; a normal one saves what it can and reports the rest
-    QStringList addArgs {QStringLiteral("add"), QStringLiteral("-A"),
-                         kind == Checkpoint::Kind::Safety ? QStringLiteral("--no-ignore-errors")
-                                                          : QStringLiteral("--ignore-errors"),
-                         QStringLiteral("--")};
-    addArgs += selection.isEmpty() ? QStringList {QStringLiteral(".")} : selection;
-    CmdResult added = git(addArgs);
+    const bool safety = kind == Checkpoint::Kind::Safety;
+    const QStringList addArgs {QStringLiteral("add"), QStringLiteral("-A"),
+                               safety ? QStringLiteral("--no-ignore-errors") : QStringLiteral("--ignore-errors"),
+                               QStringLiteral("--")};
+    CmdResult added = safety && selection.isEmpty()
+                          ? stageSafetyCheckpoint()
+                          : git(addArgs + (selection.isEmpty() ? QStringList {QStringLiteral(".")} : selection));
     // A project with nothing committed yet can't even be referenced; git says so for each one (and
     // adds everything else). When those exact messages are all it reports, nothing failed to be
     // read. Anything else (also a failure without a message, or a cancelled password prompt) stays.

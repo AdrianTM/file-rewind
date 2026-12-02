@@ -227,6 +227,7 @@ private:
         StoreLock(const StoreLock &) = delete;
         StoreLock &operator=(const StoreLock &) = delete;
     };
+    CmdResult stageSafetyCheckpoint();
     bool ensureRepo();
     Result saveCheckpoint(const QString &label, Checkpoint::Kind kind, const QStringList &files = {});
     bool projectRoots(const QStringList &files, QStringList *roots, QStringList *uncertain, bool *complete,

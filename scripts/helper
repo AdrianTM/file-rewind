@@ -295,6 +295,19 @@ op_git() {
     fi
     require_trusted_store
 
+    # The safety add can exclude untracked projects without a commit. Require literal pathspecs
+    # so even names containing Git pathspec syntax are taken literally.
+    if [[ $1 == --no-literal-pathspecs ]]; then
+        [[ -d $FOLDER && $# -ge 7 && $2 == add && $3 == -A && $4 == --no-ignore-errors &&
+            $5 == -- && $6 == ':(literal).' ]] || die "invalid safety add"
+        local exclude
+        for exclude in "${@:7}"; do
+            [[ $exclude == ':(exclude,literal)'* ]] && valid_relative "${exclude#':(exclude,literal)'}" || die "invalid exclusion"
+        done
+        git_command
+        exec "${GITCMD[@]}" "$@"
+    fi
+
     local form="" arg separator=0
     local -a paths=()
     for arg in "$@"; do
