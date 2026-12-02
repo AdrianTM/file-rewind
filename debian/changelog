@@ -1,10 +1,8 @@
-restore-gui (0.25.3) UNRELEASED; urgency=medium
+restore-gui (0.26.12) mx; urgency=medium
 
   * Test build
-  * Depend on pkexec for checkpoints of system folders, with policykit-1 as
-    the alternative on older releases.
-  * Install the helper, translations, help and desktop integration when
-    building from source as well as when building the Debian package.
+  * Install the manual page and place the 64x64 icon in the matching theme
+    directory. Reference Debian's shared GPL-3 license text.
 
- -- Adrian <adrian@mxlinux.org>  Sun, 02 Mar 2025 12:11:39 -0500
+ -- Adrian <adrian@mxlinux.org>  Tue, 01 Dec 2026 12:11:39 -0500
 
