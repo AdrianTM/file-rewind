@@ -160,7 +160,7 @@ class TestGit : public QObject
     {
         const QString path = QDir::tempPath();
         return QDir(Git::folderEligibilityError(path).isEmpty() ? path : QStringLiteral("/var/tmp"))
-            .filePath(QStringLiteral("restore-gui-test-XXXXXX"));
+            .filePath(QStringLiteral("file-rewind-test-XXXXXX"));
     }
     QTemporaryDir roots {temporaryRoot()};
     EnvOverride tempLocation {"TMPDIR", QFile::encodeName(roots.path())};
@@ -184,7 +184,7 @@ private slots:
         QVERIFY(roots.isValid());
         ::umask(022); // new files would be 0644: metadata must put the real modes back
         Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
-        QCoreApplication::setOrganizationName("restore-gui-tests");
+        QCoreApplication::setOrganizationName("file-rewind-tests");
         QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, roots.filePath("settings"));
         QSettings::setPath(QSettings::NativeFormat, QSettings::SystemScope, roots.filePath("system-settings"));
     }
@@ -201,9 +201,9 @@ private slots:
         QFETCH(bool, desktop);
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
-        const QString project = tmp.filePath("working copy/restore-gui");
+        const QString project = tmp.filePath("working copy/file-rewind");
         const QString dir = desktop ? "/translations-desktop-file" : "/translations";
-        const QString prefix = desktop ? "po/restore-gui-desktop_" : "restore-gui_";
+        const QString prefix = desktop ? "po/file-rewind-desktop_" : "file-rewind_";
         const QString suffix = desktop ? ".po" : ".ts";
         const QString german = prefix + "de" + suffix;
         const QString italian = prefix + "it" + suffix;
@@ -221,7 +221,7 @@ private slots:
         const QString readme = QFileInfo(catalogDir + italian).absolutePath() + "/README";
         writeFile(readme, "catalog notes");
         if (!desktop) {
-            writeFile(catalogDir + "restore-gui_en.ts", "original English");
+            writeFile(catalogDir + "file-rewind_en.ts", "original English");
         }
 
         auto env = QProcessEnvironment::systemEnvironment();
@@ -241,7 +241,7 @@ private slots:
         env.insert("FILTER", filter);
         QVERIFY(QDir().mkpath(catalogDir + ".tx"));
         const QByteArray config = "[o:anticapitalista:p:antix-development:r:"
-            + QByteArray(desktop ? "restore-gui-desktop" : "restore-gui") + "]\nfile_filter = "
+            + QByteArray(desktop ? "file-rewind-desktop" : "file-rewind") + "]\nfile_filter = "
             + QFile::encodeName(catalogDir + filter) + "\ntrans.de = "
             + QFile::encodeName(catalogDir + german) + "\nminimum_perc = 42\n";
         writeFile(catalogDir + ".tx/config", config);
@@ -273,7 +273,7 @@ private slots:
             QCOMPARE(readFile(catalogDir + italian), "keep Italian");
             QVERIFY(!QFileInfo::exists(catalogDir + spanish));
             if (!desktop) {
-                QCOMPARE(readFile(catalogDir + "restore-gui_en.ts"), "original English");
+                QCOMPARE(readFile(catalogDir + "file-rewind_en.ts"), "original English");
             }
         }
 
@@ -286,7 +286,7 @@ private slots:
         QCOMPARE(readFile(readme), "catalog notes");
         QCOMPARE(readFile(catalogDir + ".tx/config"), config);
         if (!desktop) {
-            QCOMPARE(readFile(catalogDir + "restore-gui_en.ts"), "original English updated");
+            QCOMPARE(readFile(catalogDir + "file-rewind_en.ts"), "original English updated");
         }
     }
 
@@ -529,7 +529,7 @@ esac
         QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
         const QString store = git.gitDir();
         const QByteArray other = "# keep this\n0 0 * * * /usr/bin/true\n";
-        const QByteArray job = "0 * * * * restore-gui --auto-checkpoint '" + dir.path().toUtf8()
+        const QByteArray job = "0 * * * * file-rewind --auto-checkpoint '" + dir.path().toUtf8()
                                + "' --store '" + store.toUtf8() + "'\n";
         const bool active = mode != "off" && mode != "no-table" && !noProgram;
         writeFile(table, active ? other + job : other);
@@ -596,11 +596,11 @@ esac
         QVERIFY(!Git::folderEligibilityError("/").isEmpty());
         for (const QString &area : QStringList {"/proc", "/sys", "/dev", "/run", "/tmp"}) {
             QVERIFY2(!Git::folderEligibilityError(area).isEmpty(), qPrintable(area));
-            QVERIFY(!Git::folderEligibilityError(area + "/restore-gui-missing/child").isEmpty());
+            QVERIFY(!Git::folderEligibilityError(area + "/file-rewind-missing/child").isEmpty());
             QVERIFY(Git::folderEligibilityError(area + "-other").isEmpty());
         }
         QTemporaryDir allowed;
-        QTemporaryDir excluded("/tmp/restore-gui-excluded-XXXXXX");
+        QTemporaryDir excluded("/tmp/file-rewind-excluded-XXXXXX");
         QVERIFY(allowed.isValid() && excluded.isValid());
         const QString link = allowed.filePath("link");
         QVERIFY(QFile::link(excluded.path(), link));
@@ -645,7 +645,7 @@ esac
     void excludedFoldersAreRefusedBeforeCheckpoint()
     {
         QTemporaryDir data;
-        QTemporaryDir excluded("/tmp/restore-gui-excluded-XXXXXX");
+        QTemporaryDir excluded("/tmp/file-rewind-excluded-XXXXXX");
         QVERIFY(data.isValid() && excluded.isValid());
         const QString alias = data.filePath("alias");
         QVERIFY(QFile::link(excluded.path(), alias));
@@ -664,7 +664,7 @@ esac
             env.insert("HOME", data.path());
             env.insert("XDG_DATA_HOME", data.filePath("store"));
             process.setProcessEnvironment(env);
-            process.start(RESTORE_GUI_BINARY, {"--auto-checkpoint", path});
+            process.start(FILE_REWIND_BINARY, {"--auto-checkpoint", path});
             QVERIFY(process.waitForFinished());
             QCOMPARE(process.exitCode(), 1);
             QVERIFY(process.readAllStandardError().contains(refusal.toUtf8()));
@@ -676,7 +676,7 @@ esac
     void helperRejectsExcludedFolder()
     {
         QTemporaryDir root;
-        QTemporaryDir excluded("/tmp/restore-gui-excluded-XXXXXX");
+        QTemporaryDir excluded("/tmp/file-rewind-excluded-XXXXXX");
         QVERIFY(excluded.isValid());
         if (!useHelper(root)) {
             QSKIP("helper tests run as an ordinary user only");
@@ -1273,12 +1273,12 @@ esac
         if (getuid() == 0 || qEnvironmentVariableIsSet("PKEXEC_UID")) {
             return false;
         }
-        qputenv("RESTORE_GUI_HELPER_TEST_ROOT", QFile::encodeName(root.path()));
+        qputenv("FILE_REWIND_HELPER_TEST_ROOT", QFile::encodeName(root.path()));
         installProgram(root);
-        Git::setStoreRootsForTesting(roots.path() + "/user", root.path() + "/var-lib-restore-gui");
+        Git::setStoreRootsForTesting(roots.path() + "/user", root.path() + "/var-lib-file-rewind");
         Cmd::setHelperForTesting(QStringLiteral(HELPER_PATH));
         Git::setForceElevationForTesting(true);
-        Schedule::setSystemCronFileForTesting(root.filePath("cron.d/restore-gui"));
+        Schedule::setSystemCronFileForTesting(root.filePath("cron.d/file-rewind"));
         return true;
     }
     void cleanup()
@@ -1291,10 +1291,10 @@ esac
         Git::setFailMetadataForTesting(false);
         Cmd::setHelperForTesting({});
         Git::setStoreRootsForTesting(roots.path() + "/user", roots.path() + "/system");
-        qunsetenv("RESTORE_GUI_HELPER_TEST_ROOT");
-        qunsetenv("RESTORE_GUI_HELPER_TEST_LOCK_TRIES");
+        qunsetenv("FILE_REWIND_HELPER_TEST_ROOT");
+        qunsetenv("FILE_REWIND_HELPER_TEST_LOCK_TRIES");
     }
-    // One persistent flock()ed file per folder, shared with Restore GUI running as root
+    // One persistent flock()ed file per folder, shared with File Rewind running as root
     static bool tryFlock(const QString &path, int *fd)
     {
         *fd = ::open(QFile::encodeName(path).constData(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -1308,16 +1308,16 @@ esac
     }
     static QString lockPath(const QTemporaryDir &root, const QString &folder)
     {
-        return root.path() + "/var-lib-restore-gui/locks/"
+        return root.path() + "/var-lib-file-rewind/locks/"
                + QCryptographicHash::hash(folder.toUtf8(), QCryptographicHash::Sha1).toHex().left(16) + ".lock";
     }
     // The helper runs the installed program (as root) to record and apply permissions:
     // in tests, a copy of the program just built
     static void installProgram(const QTemporaryDir &root)
     {
-        QFile::remove(root.path() + "/restore-gui");
-        QVERIFY(QFile::copy(RESTORE_GUI_BINARY, root.path() + "/restore-gui"));
-        QFile::setPermissions(root.path() + "/restore-gui",
+        QFile::remove(root.path() + "/file-rewind");
+        QVERIFY(QFile::copy(FILE_REWIND_BINARY, root.path() + "/file-rewind"));
+        QFile::setPermissions(root.path() + "/file-rewind",
                               QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner
                                   | QFileDevice::ReadOther | QFileDevice::ExeOther);
     }
@@ -1402,7 +1402,7 @@ esac
         Git git(dir.path());
         QVERIFY(git.needsElevation());
         QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
-        QCOMPARE(QFileInfo(root.path() + "/var-lib-restore-gui").permissions(),
+        QCOMPARE(QFileInfo(root.path() + "/var-lib-file-rewind").permissions(),
                  QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner | QFileDevice::ReadUser
                      | QFileDevice::WriteUser | QFileDevice::ExeUser);
         const Checkpoint one = git.checkpoints().first();
@@ -1440,15 +1440,15 @@ esac
         writeFile(folder + "/a.txt", "v1");
         Git git(folder);
         QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
-        const QString cron = root.path() + "/cron.d/restore-gui";
+        const QString cron = root.path() + "/cron.d/file-rewind";
         QString error;
-        QFile::remove(root.path() + "/restore-gui");
+        QFile::remove(root.path() + "/file-rewind");
         QVERIFY(!Schedule::set(folder, git.gitDir(), true, Schedule::Frequency::Daily, &error));
         QVERIFY(error.contains("not installed"));
 
         installProgram(root);
         QVERIFY(Schedule::set(folder, git.gitDir(), true, Schedule::Frequency::Daily, &error));
-        QCOMPARE(readFile(cron), "30 12 * * * root " + QFile::encodeName(root.path()) + "/restore-gui --auto-checkpoint '"
+        QCOMPARE(readFile(cron), "30 12 * * * root " + QFile::encodeName(root.path()) + "/file-rewind --auto-checkpoint '"
                                      + QFile::encodeName(parent.path()) + "/it'\\''s 100\\%' --store '"
                                      + QFile::encodeName(git.gitDir()) + "'\n");
         QVERIFY(Schedule::set(folder, git.gitDir(), true, Schedule::Frequency::Off, &error));
@@ -1478,7 +1478,7 @@ esac
             QVERIFY(job->state() == QProcess::NotRunning || job->waitForFinished(30000));
             QCOMPARE(job->exitCode(), 0);
         }
-        QCOMPARE(readFile(root.path() + "/cron.d/restore-gui").count('\n'), 8);
+        QCOMPARE(readFile(root.path() + "/cron.d/file-rewind").count('\n'), 8);
     }
 
     void helperLockIsSharedWithRootJobs()
@@ -1503,7 +1503,7 @@ esac
         QVERIFY(QFile::exists(lock)); // never removed
 
         // While a root job holds it, another program asking the helper gets "busy"
-        qputenv("RESTORE_GUI_HELPER_TEST_LOCK_WAIT", "1");
+        qputenv("FILE_REWIND_HELPER_TEST_LOCK_WAIT", "1");
         QProcess contender;
         contender.start("/bin/bash", {"-c", "/bin/bash \"$0\" lock \"$1\" \"$2\"; exit $?", HELPER_PATH,
                                       git.gitDir(), git.folder()});
@@ -1586,7 +1586,7 @@ esac
         QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
         for (QString &arg : args) {
             arg.replace("STORE", git.gitDir()).replace("FOLDER", git.folder());
-            arg.replace("FMT_H", "--format=%x1e%H%x1f%at%x1f%s%x1f%(trailers:key=Restore-GUI-Kind,valueonly,separator=)%x1f");
+            arg.replace("FMT_H", "--format=%x1e%H%x1f%at%x1f%s%x1f%(trailers:key=File-Rewind-Kind,valueonly,separator=)%x1f");
         }
         const CmdResult result = Cmd::runHelper(args);
         QCOMPARE(result.exitCode, 3);
@@ -1764,7 +1764,7 @@ esac
         Git::setRootTrustCheckForTesting(int(getuid()));
         Git git(dir.path());
         QCOMPARE(git.untrustedReason(), QString());
-        runGit(dir.path(), {"config", "--file", git.gitDir() + "/config", "restore-gui.folder", "/somewhere/else"});
+        runGit(dir.path(), {"config", "--file", git.gitDir() + "/config", "file-rewind.folder", "/somewhere/else"});
         QVERIFY(!git.deleteAllCheckpoints());
         QVERIFY(QFileInfo::exists(git.gitDir()));
     }
@@ -1899,12 +1899,12 @@ esac
     void systemJobFormats()
     {
         QTemporaryDir dir;
-        const QString cron = dir.path() + "/restore-gui";
+        const QString cron = dir.path() + "/file-rewind";
         Schedule::setSystemCronFileForTesting(cron);
         writeFile(cron, "0 * * * * root cd /data/direct && git add . && git commit -m \"Scheduled checkpoint\"\n"
-                        "0 * * * * root /usr/bin/restore-gui --auto-checkpoint '/data/folder-only'\n"
-                        "0 * * * * root /usr/bin/restore-gui --auto-checkpoint '/data/bound' --store '/var/lib/x.git'\n"
-                        "0 * * * * root /usr/bin/restore-gui --store '/var/lib/y.git' --auto-checkpoint '/data/misplaced'\n");
+                        "0 * * * * root /usr/bin/file-rewind --auto-checkpoint '/data/folder-only'\n"
+                        "0 * * * * root /usr/bin/file-rewind --auto-checkpoint '/data/bound' --store '/var/lib/x.git'\n"
+                        "0 * * * * root /usr/bin/file-rewind --store '/var/lib/y.git' --auto-checkpoint '/data/misplaced'\n");
         QCOMPARE(Schedule::current("/data/direct", true), Schedule::Frequency::Hourly);   // runs git directly
         QCOMPARE(Schedule::current("/data/folder-only", true), Schedule::Frequency::Off); // refused when it runs
         QCOMPARE(Schedule::current("/data/bound", true), Schedule::Frequency::Hourly);
@@ -2003,7 +2003,7 @@ esac
             QSKIP("helper tests run as an ordinary user only");
         }
         installProgram(root);
-        const QString program = root.path() + "/restore-gui";
+        const QString program = root.path() + "/file-rewind";
         const QString kept = parent.path() + "/kept";
         const QString other = parent.path() + "/other";
         QVERIFY(QDir().mkpath(kept));
@@ -2014,11 +2014,11 @@ esac
         QCOMPARE(otherGit.createCheckpoint("one"), Git::Result::Created);
         const QByteArray current = "30 12 * * * root " + QFile::encodeName(program) + " --auto-checkpoint '"
                                    + QFile::encodeName(kept) + "' --store '" + QFile::encodeName(keptGit.gitDir()) + "'";
-        const QString cron = root.path() + "/cron.d/restore-gui";
+        const QString cron = root.path() + "/cron.d/file-rewind";
         QVERIFY(QDir().mkpath(root.path() + "/cron.d"));
         writeFile(cron, "# a comment\n"
-                        "0 * * * * root '/home/dev/build/restore-gui' --auto-checkpoint '/etc'\n"
-                        "0 * * * * root '/home/dev/build/restore-gui' --auto-checkpoint '/srv' --store '/var/lib/restore-gui/x.git'\n"
+                        "0 * * * * root '/home/dev/build/file-rewind' --auto-checkpoint '/etc'\n"
+                        "0 * * * * root '/home/dev/build/file-rewind' --auto-checkpoint '/srv' --store '/var/lib/file-rewind/x.git'\n"
                         "0 * * * * root cd /opt && git add . && git commit -m \"Scheduled checkpoint\"\n"
                         + current + "\n");
         if (viaSchedule) {
@@ -2049,9 +2049,9 @@ esac
         Git git(dir.path());
         writeFile(dir.path() + "/a.txt", "v1");
         QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
-        const QString cron = root.path() + "/cron.d/restore-gui";
+        const QString cron = root.path() + "/cron.d/file-rewind";
         QVERIFY(QDir().mkpath(root.path() + "/cron.d"));
-        const QByteArray original = "0 * * * * root /usr/bin/restore-gui --auto-checkpoint '/x' --store '/y'\n";
+        const QByteArray original = "0 * * * * root /usr/bin/file-rewind --auto-checkpoint '/x' --store '/y'\n";
         writeFile(cron, original);
         QFile::setPermissions(cron, QFileDevice::WriteOwner);
         const int cleaned = Cmd::runHelper({"clean-schedules"}).exitCode;
@@ -2073,21 +2073,21 @@ esac
         QFile file(QStringLiteral(SOURCE_DIR "/debian/postinst"));
         QVERIFY(file.open(QIODevice::ReadOnly));
         QByteArray script = file.readAll();
-        QVERIFY(script.contains("/usr/lib/restore-gui/helper clean-schedules"));
+        QVERIFY(script.contains("/usr/lib/file-rewind/helper clean-schedules"));
         // The test helper's path arrives through the environment, quoted, so spaces in it are fine
-        script.replace("/usr/lib/restore-gui/helper", "/bin/bash \"$RESTORE_GUI_TEST_HELPER\"");
-        qputenv("RESTORE_GUI_TEST_HELPER", HELPER_PATH);
+        script.replace("/usr/lib/file-rewind/helper", "/bin/bash \"$FILE_REWIND_TEST_HELPER\"");
+        qputenv("FILE_REWIND_TEST_HELPER", HELPER_PATH);
         script.replace("#DEBHELPER#", "");
         writeFile(root.path() + "/postinst", script);
-        const QString cron = root.path() + "/cron.d/restore-gui";
+        const QString cron = root.path() + "/cron.d/file-rewind";
         QVERIFY(QDir().mkpath(root.path() + "/cron.d"));
-        writeFile(cron, "0 * * * * root '/home/dev/build/restore-gui' --auto-checkpoint '/etc'\n");
+        writeFile(cron, "0 * * * * root '/home/dev/build/file-rewind' --auto-checkpoint '/etc'\n");
 
         // The cron lock is busy: configuration fails and the old job is still there
-        QVERIFY(QDir().mkpath(root.path() + "/var-lib-restore-gui/locks"));
+        QVERIFY(QDir().mkpath(root.path() + "/var-lib-file-rewind/locks"));
         int fd = -1;
-        QVERIFY(tryFlock(root.path() + "/var-lib-restore-gui/locks/cron.lock", &fd));
-        qputenv("RESTORE_GUI_HELPER_TEST_LOCK_WAIT", "1");
+        QVERIFY(tryFlock(root.path() + "/var-lib-file-rewind/locks/cron.lock", &fd));
+        qputenv("FILE_REWIND_HELPER_TEST_LOCK_WAIT", "1");
         QProcess first;
         first.start("/bin/sh", {root.path() + "/postinst", "configure"});
         QVERIFY(first.waitForFinished(30000));
@@ -2099,13 +2099,13 @@ esac
         ::close(fd);
         const QByteArray before = readFile(cron);
         writeFile(root.path() + "/failing-read-helper",
-                  "cat() { return 1; }\nsource \"$RESTORE_GUI_REAL_HELPER\" \"$@\"\n");
-        qputenv("RESTORE_GUI_REAL_HELPER", HELPER_PATH);
-        qputenv("RESTORE_GUI_TEST_HELPER", QFile::encodeName(root.path() + "/failing-read-helper"));
+                  "cat() { return 1; }\nsource \"$FILE_REWIND_REAL_HELPER\" \"$@\"\n");
+        qputenv("FILE_REWIND_REAL_HELPER", HELPER_PATH);
+        qputenv("FILE_REWIND_TEST_HELPER", QFile::encodeName(root.path() + "/failing-read-helper"));
         QProcess unreadable;
         unreadable.start("/bin/sh", {root.path() + "/postinst", "configure"});
         QVERIFY(unreadable.waitForFinished(30000));
-        qputenv("RESTORE_GUI_TEST_HELPER", HELPER_PATH);
+        qputenv("FILE_REWIND_TEST_HELPER", HELPER_PATH);
         QVERIFY(unreadable.exitCode() != 0);
         QVERIFY(unreadable.readAllStandardError().contains("cannot read"));
         QCOMPARE(readFile(cron), before);
@@ -2217,7 +2217,7 @@ esac
         writeFile(dir.path() + "/kept", "v2");
         setMode(dir.path() + "/kept", 0600);
         QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
-        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "update-ref", "-d", "refs/notes/restore-gui-meta"});
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "update-ref", "-d", "refs/notes/file-rewind-meta"});
 
         QVERIFY(git.restoreFiles(one, {"kept", "private/new"}));
         QCOMPARE(readFile(dir.path() + "/kept"), QByteArray("v1"));
@@ -2236,7 +2236,7 @@ esac
         QTest::newRow("path outside") << QStringList {"apply-metadata", "STORE", "FOLDER", "HEX", "HEX", "files", "--", "../x"};
         QTest::newRow("record outside") << QStringList {"record-metadata", "STORE", "FOLDER", "--", "../x"};
         QTest::newRow("record without separator") << QStringList {"record-metadata", "STORE", "FOLDER", "a.txt"};
-        QTest::newRow("writing notes directly") << QStringList {"git", "STORE", "FOLDER", "notes", "--ref=restore-gui-meta",
+        QTest::newRow("writing notes directly") << QStringList {"git", "STORE", "FOLDER", "notes", "--ref=file-rewind-meta",
                                                                 "add", "-f", "-C", "HEX", "HEX"};
         QTest::newRow("hash-object") << QStringList {"git", "STORE", "FOLDER", "hash-object", "-w", "--stdin"};
     }
@@ -2380,7 +2380,7 @@ esac
         const Checkpoint one = git.checkpoints().first();
         writeFile(dir.path() + "/a.txt", "v2");
         QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
-        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "add", "-f", "-m",
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=file-rewind-meta", "add", "-f", "-m",
                             "garbage", one.id});
         const ChangeScan scan = git.changesSince(one.id);
         QVERIFY(!scan.ok());
@@ -2412,10 +2412,10 @@ esac
         Git::setFailRecordForTesting(false);
         QCOMPARE(first, Git::Result::Partial); // saved, but not completely
         QVERIFY(!git.lastError().isEmpty()); // reported
-        QCOMPARE(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "list", "HEAD"}),
+        QCOMPARE(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=file-rewind-meta", "list", "HEAD"}),
                  QByteArray());
         QCOMPARE(git.createCheckpoint("again"), Git::Result::Created);
-        QVERIFY(!runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "list", "HEAD"})
+        QVERIFY(!runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=file-rewind-meta", "list", "HEAD"})
                      .isEmpty());
     }
 
@@ -2431,7 +2431,7 @@ esac
         writeFile(dir.path() + "/a.txt", "v2");
         setMode(dir.path() + "/a.txt", 0600);
         QCOMPARE(git.createCheckpoint("two"), Git::Result::Created);
-        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "update-ref", "-d", "refs/notes/restore-gui-meta"});
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "update-ref", "-d", "refs/notes/file-rewind-meta"});
 
         QString safetyId;
         QVERIFY(git.restoreFolder(one, &safetyId));
@@ -3898,7 +3898,7 @@ esac
             env.insert("XDG_DATA_HOME", data.path()); // its own personal store
             env.insert("HOME", data.path());
             process.setProcessEnvironment(env);
-            process.start(RESTORE_GUI_BINARY, {"--auto-checkpoint", dir.path()});
+            process.start(FILE_REWIND_BINARY, {"--auto-checkpoint", dir.path()});
             process.waitForFinished(60000);
             *output = process.readAllStandardError();
             return process.exitCode();
@@ -3935,7 +3935,7 @@ esac
         QVERIFY2(message.contains("test: reading the checkpoint failed"), qPrintable(message));
         QCOMPARE(git.checkpoints().size(), 1);
         QCOMPARE(git.fileContent(git.checkpoints().first().id, "notes"), QByteArray("mine"));
-        QVERIFY(!runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "list", "HEAD"})
+        QVERIFY(!runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=file-rewind-meta", "list", "HEAD"})
                      .trimmed()
                      .isEmpty());
     }
@@ -3997,7 +3997,7 @@ esac
             env.insert("XDG_DATA_HOME", data.path());
             env.insert("HOME", data.path());
             process.setProcessEnvironment(env);
-            process.start(RESTORE_GUI_BINARY, {"--auto-checkpoint", dir.path()});
+            process.start(FILE_REWIND_BINARY, {"--auto-checkpoint", dir.path()});
             process.waitForFinished(60000);
             codes << process.exitCode();
             output += process.readAllStandardError();
@@ -4169,7 +4169,7 @@ esac
         Git git(dir.path());
         QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
         const Checkpoint one = git.checkpoints().first();
-        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "update-ref", "-d", "refs/notes/restore-gui-meta"});
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "update-ref", "-d", "refs/notes/file-rewind-meta"});
         writeFile(dir.path() + "/a.txt", "v2");
         setMode(dir.path() + "/a.txt", 0640);
         QVERIFY(git.restoreFiles(one, {"a.txt"}));
@@ -4215,7 +4215,7 @@ esac
         hash.closeWriteChannel();
         QVERIFY(hash.waitForFinished());
         const QString blob = QString::fromLatin1(hash.readAllStandardOutput().trimmed());
-        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "add", "-f", "-C", blob, one.id});
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=file-rewind-meta", "add", "-f", "-C", blob, one.id});
         QVERIFY(!git.restoreFiles(one, {"a.txt"}));
         QCOMPARE(readFile(dir.path() + "/a.txt"), QByteArray("v2"));
     }
@@ -4300,7 +4300,7 @@ esac
         hash.write("700 " + uid + ' ' + QByteArray::number(getgid()) + " d " + '\0' + "644 " + uid + " 0 f a.txt" + '\0');
         hash.closeWriteChannel();
         QVERIFY(hash.waitForFinished());
-        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=restore-gui-meta", "add", "-f", "-C",
+        runGit(dir.path(), {"--git-dir=" + git.gitDir(), "notes", "--ref=file-rewind-meta", "add", "-f", "-C",
                             QString::fromLatin1(hash.readAllStandardOutput().trimmed()), one.id});
         QVERIFY(!git.restoreFiles(one, {"a.txt"}));
         QVERIFY(git.lastError().contains("a.txt"));

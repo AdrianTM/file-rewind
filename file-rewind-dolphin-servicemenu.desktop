@@ -5,6 +5,6 @@ X-KDE-ServiceTypes=KonqPopupMenu/Plugin
 Actions=earlierVersions;
 
 [Desktop Action earlierVersions]
-Name=Earlier versions (Restore GUI)
-Icon=restore-gui
-Exec=restore-gui %f
+Name=Earlier versions (File Rewind)
+Icon=file-rewind
+Exec=file-rewind %f

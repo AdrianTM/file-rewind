@@ -8,7 +8,7 @@ if ! command -v tx >/dev/null; then
     exit 1
 fi
 
-resource=$(basename -- "$(dirname -- "$PWD")")
+resource="file-rewind"
 case $1 in
     qt)
         catalogDir=.

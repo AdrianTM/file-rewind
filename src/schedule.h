@@ -25,8 +25,8 @@
 #include <QString>
 
 // Automatic checkpoints through cron. Folders the user owns go in the user's
-// crontab; system folders go in /etc/cron.d/restore-gui (run as root).
-// Each entry runs: restore-gui --auto-checkpoint '<folder>'
+// crontab; system folders go in /etc/cron.d/file-rewind (run as root).
+// Each entry runs: file-rewind --auto-checkpoint '<folder>'
 namespace Schedule
 {
 enum class Frequency { Off, Hourly, Daily, Weekly, AtStartup };

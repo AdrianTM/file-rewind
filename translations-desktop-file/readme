@@ -2,7 +2,7 @@
 Assumptions:
 
 original *.desktop files are in top level of git folder
-name of parent folder above translations-desktop is the name of the project, at least for transifex purposes
+the desktop translation resource is file-rewind-desktop
 
 initial setup
 

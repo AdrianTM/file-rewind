@@ -1,6 +1,6 @@
-restore-gui (0.26.12) mx; urgency=medium
+file-rewind (0.26.12) mx; urgency=medium
 
-  * Test build
+  * Rename the application, package and executable to File Rewind.
   * Install the manual page and place the 64x64 icon in the matching theme
     directory. Reference Debian's shared GPL-3 license text.
 

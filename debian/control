@@ -1,12 +1,13 @@
-Source: restore-gui
+Source: file-rewind
 Section: admin
 Priority: optional
 Maintainer: Adrian <adrian@mxlinux.org>
 Build-Depends: debhelper-compat (=12), cmake (>= 3.16), ninja-build, qt6-base-dev, qt6-base-dev-tools, qt6-tools-dev, qt6-tools-dev-tools
 Standards-Version: 4.5.1
-Vcs-Git: git://github.com/AdrianTM/restore-gui
+Vcs-Git: https://github.com/AdrianTM/file-rewind.git
+Vcs-Browser: https://github.com/AdrianTM/file-rewind
 
-Package: restore-gui
+Package: file-rewind
 Architecture: any
 Depends: xdg-utils | mx-viewer,
          git,
@@ -14,8 +15,6 @@ Depends: xdg-utils | mx-viewer,
          ${misc:Depends},
          ${shlibs:Depends}
 Recommends: cron | cron-daemon
-Description: Git-based checkpoint and restore utility
- A GUI application that leverages Git to create and restore checkpoints
- within a directory. This tool allows users to easily track changes,
- create snapshots, and roll back to previous states of their files
- without requiring Git knowledge.
+Description: save folder checkpoints and recover earlier file versions
+ File Rewind saves checkpoints manually or on a schedule. Browse changes
+ and bring back an earlier version of one file or a whole folder.

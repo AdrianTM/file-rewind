@@ -52,8 +52,8 @@
 
 namespace
 {
-const QString kindTrailer = QStringLiteral("Restore-GUI-Kind");
-const QString configKey = QStringLiteral("restore-gui.folder");
+const QString kindTrailer = QStringLiteral("File-Rewind-Kind");
+const QString configKey = QStringLiteral("file-rewind.folder");
 int openParent(const QByteArray &root, const QByteArray &rel, QByteArray *leaf, qsizetype *parentLength = nullptr);
 
 // Git reports these skips on stderr even when the command succeeds. Keep the whole
@@ -67,7 +67,7 @@ QRegularExpressionMatchIterator unreadableDirectoryWarnings(const QByteArray &di
 }
 
 // Temporary and lock files that are not worth keeping in checkpoints
-const QString defaultExcludes = QStringLiteral("# Added by Restore GUI: temporary files that are not worth keeping\n"
+const QString defaultExcludes = QStringLiteral("# Added by File Rewind: temporary files that are not worth keeping\n"
                                                ".~lock.*#\n"
                                                "~$*\n"
                                                "*.swp\n"
@@ -422,12 +422,12 @@ QString Git::userStoreRoot()
     if (!testUserStoreRoot.isEmpty()) {
         return testUserStoreRoot;
     }
-    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/restore-gui");
+    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/file-rewind");
 }
 
 QString Git::systemStoreRoot()
 {
-    return testSystemStoreRoot.isEmpty() ? QStringLiteral("/var/lib/restore-gui") : testSystemStoreRoot;
+    return testSystemStoreRoot.isEmpty() ? QStringLiteral("/var/lib/file-rewind") : testSystemStoreRoot;
 }
 
 QString Git::storeName(const QString &folder)
@@ -717,7 +717,7 @@ bool Git::lockStore()
         if (!result.ok()) {
             setError(result);
             if (!result.authCancelled) {
-                error = tr("Another Restore GUI window or an automatic checkpoint is busy with this folder. "
+                error = tr("Another File Rewind window or an automatic checkpoint is busy with this folder. "
                            "Please try again in a moment.");
             }
             return false;
@@ -760,7 +760,7 @@ bool Git::lockStore()
     while (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
         if (waited.elapsed() > lockWaitMs) {
             ::close(fd);
-            error = tr("Another Restore GUI window or an automatic checkpoint is busy with this folder. "
+            error = tr("Another File Rewind window or an automatic checkpoint is busy with this folder. "
                        "Please try again in a moment.");
             return false;
         }
@@ -1709,7 +1709,7 @@ QString Git::projectNotes() const
                      + '\n' + excludedProjects.join('\n');
     }
     if (!uncertainProjects.isEmpty()) {
-        notes << tr("These folders may be separate Git projects (Restore GUI could not check), whose files "
+        notes << tr("These folders may be separate Git projects (File Rewind could not check), whose files "
                     "would not be saved:")
                      + '\n' + uncertainProjects.join('\n');
     } else if (!projectsChecked) {
@@ -1970,7 +1970,7 @@ Git::Result Git::saveCheckpoint(const QString &label, Checkpoint::Kind kind, con
         if (kind == Checkpoint::Kind::Safety) {
             return Result::Failed;
         }
-        reasons << tr("Restore GUI could not check whether some folders are separate Git projects:") + '\n' + error;
+        reasons << tr("File Rewind could not check whether some folders are separate Git projects:") + '\n' + error;
         incompleteSave = true;
     }
     if (!recordMetadata(selection)) {
@@ -2073,7 +2073,7 @@ bool Git::stageRestoreCollisions(const Checkpoint &target, const QStringList &fi
                                  QByteArray *staged)
 {
     const QString unsafeNames
-        = tr("Some file names here are not valid text, so Restore GUI can't restore them safely.");
+        = tr("Some file names here are not valid text, so File Rewind can't restore them safely.");
     auto readable = [](const QByteArray &path) { return QString::fromUtf8(path).toUtf8() == path; };
 
     QStringList treeArgs {QStringLiteral("ls-tree"), QStringLiteral("-r"), QStringLiteral("-z"),
@@ -2457,7 +2457,7 @@ CmdResult Git::privately(const std::function<CmdResult()> &operation)
 
 // ---- File metadata (permissions, owner, group) ------------------------------------------------
 // Git records only whether a file is executable. So each checkpoint also gets a note (in
-// refs/notes/restore-gui-meta) of "mode uid gid type path" records for every entry of its tree,
+// refs/notes/file-rewind-meta) of "mode uid gid type path" records for every entry of its tree,
 // the folders above them and the folder itself ("."). Restores create everything private
 // (umask 077) and then give each restored entry its recorded metadata.
 // For system folders, recording and applying run as the installed program as root (started by the
@@ -2465,7 +2465,7 @@ CmdResult Git::privately(const std::function<CmdResult()> &operation)
 
 namespace
 {
-const QString metadataRef = QStringLiteral("--ref=restore-gui-meta");
+const QString metadataRef = QStringLiteral("--ref=file-rewind-meta");
 
 bool parseMetadata(const QByteArray &data, Git::Metadata *map)
 {
@@ -3022,7 +3022,7 @@ bool Git::restoreInProgress(const QString &targetId, const QString &safetyId)
 
 QString Git::planPath() const
 {
-    return repoDir + QStringLiteral("/restore-gui-plan");
+    return repoDir + QStringLiteral("/file-rewind-plan");
 }
 
 bool Git::savePlan(const QString &targetId, const QString &safetyId, const QStringList &files, bool whole,
@@ -3035,7 +3035,7 @@ bool Git::savePlan(const QString &targetId, const QString &safetyId, const QStri
     }
     QByteArray data;
     QDataStream out(&data, QIODevice::WriteOnly);
-    out << QStringLiteral("restore-gui-plan-3") << holder << qint8(state)
+    out << QStringLiteral("file-rewind-plan-3") << holder << qint8(state)
         << qint8(objectHash == QCryptographicHash::Sha256 ? 2 : 1) << targetId << safetyId << files << whole
         << qint64(plan.size());
     for (const PlanEntry &entry : plan) {
@@ -3091,7 +3091,7 @@ bool Git::loadPlan(const QString &targetId, const QString &safetyId, const QStri
     in >> magic >> holder >> planState >> format >> target >> safety >> selection >> scope >> count;
     objectHash = format == 2 ? QCryptographicHash::Sha256 : QCryptographicHash::Sha1;
     const QString me = holderToken();
-    if (magic != QLatin1String("restore-gui-plan-3") || me.isEmpty() || holder != me || planState != qint8(state)
+    if (magic != QLatin1String("file-rewind-plan-3") || me.isEmpty() || holder != me || planState != qint8(state)
         || (format != 1 && format != 2)
         || target != targetId || safety != safetyId || selection != files || scope != whole || count < 0) {
         error = tr("Permissions can only be applied by a restore that was checked first.");
@@ -3134,7 +3134,7 @@ bool Git::expectedContents(QList<PlanEntry> *plan)
     } else if (format.outText() == QLatin1String("sha256")) {
         objectHash = QCryptographicHash::Sha256;
     } else {
-        error = tr("The checkpoints of this folder are stored in a format Restore GUI can't check.");
+        error = tr("The checkpoints of this folder are stored in a format File Rewind can't check.");
         return false;
     }
     QByteArray request;

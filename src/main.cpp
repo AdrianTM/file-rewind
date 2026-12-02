@@ -69,7 +69,7 @@ void setupParser(QCommandLineParser &parser, const QCommandLineOption &autoOptio
                  const QCommandLineOption &remindOption)
 {
     parser.setApplicationDescription(QObject::tr(
-        "Keep checkpoints of a folder and bring back earlier versions of your files.\n\nUses git underneath; if you "
+        "Save folder checkpoints automatically and bring back earlier versions of your files.\n\nUses git underneath; if you "
         "need more options, use git directly or another git program."));
     parser.addHelpOption();
     parser.addVersionOption();
@@ -109,14 +109,14 @@ int autoCheckpoint(const QString &folder, const QString &store)
 int internalMetadata(const QStringList &args)
 {
     const bool testMode = !Cmd::isRoot() && qEnvironmentVariableIsEmpty("PKEXEC_UID")
-                          && !qEnvironmentVariableIsEmpty("RESTORE_GUI_HELPER_TEST_ROOT");
+                          && !qEnvironmentVariableIsEmpty("FILE_REWIND_HELPER_TEST_ROOT");
     if (!Cmd::isRoot() && !testMode) {
         qWarning("only for the privileged helper");
         return 3;
     }
     if (testMode) { // the helper's test locations, the test user standing in for root
-        Git::setStoreRootsForTesting({}, qEnvironmentVariable("RESTORE_GUI_HELPER_TEST_ROOT")
-                                             + QStringLiteral("/var-lib-restore-gui"));
+        Git::setStoreRootsForTesting({}, qEnvironmentVariable("FILE_REWIND_HELPER_TEST_ROOT")
+                                             + QStringLiteral("/var-lib-file-rewind"));
         Git::setActAsRootForTesting(int(getuid()));
     }
     static const QRegularExpression hex(QStringLiteral("^[0-9a-f]{40}$"));
@@ -176,7 +176,7 @@ int main(int argc, char *argv[])
 {
     if (argc >= 2 && std::strcmp(argv[1], "--internal-metadata") == 0) {
         const QCoreApplication app(argc, argv);
-        QCoreApplication::setApplicationName(QStringLiteral("restore-gui"));
+        QCoreApplication::setApplicationName(QStringLiteral("file-rewind"));
         QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
         return internalMetadata(QCoreApplication::arguments().mid(2));
     }
@@ -206,11 +206,15 @@ int main(int argc, char *argv[])
     } else {
         app = std::make_unique<QApplication>(argc, argv);
     }
-    QCoreApplication::setApplicationName(QStringLiteral("restore-gui"));
+    QCoreApplication::setApplicationName(QStringLiteral("file-rewind"));
     QCoreApplication::setApplicationVersion(QStringLiteral(VERSION));
     QCoreApplication::setOrganizationName(QStringLiteral("MX-Linux"));
     if (getuid() == 0) {
         qputenv("HOME", "/root");
+    }
+    if (!headless) {
+        QApplication::setApplicationDisplayName(QStringLiteral("File Rewind"));
+        QApplication::setDesktopFileName(QStringLiteral("file-rewind"));
     }
     loadTranslations(*app);
 
@@ -233,8 +237,8 @@ int main(int argc, char *argv[])
 
     if (parser.isSet(remindOption)) {
         QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
-        const int delay = qEnvironmentVariableIsSet("RESTORE_GUI_REMIND_DELAY")
-                              ? qEnvironmentVariableIntValue("RESTORE_GUI_REMIND_DELAY")
+        const int delay = qEnvironmentVariableIsSet("FILE_REWIND_REMIND_DELAY")
+                              ? qEnvironmentVariableIntValue("FILE_REWIND_REMIND_DELAY")
                               : 90;
         Reminder reminder;
         return reminder.run(delay);
@@ -246,7 +250,7 @@ int main(int argc, char *argv[])
     }
 
     QApplication::setWindowIcon(
-        QIcon::fromTheme(QApplication::applicationName(), QIcon(QStringLiteral("/usr/share/pixmaps/restore-gui.png"))));
+        QIcon::fromTheme(QApplication::applicationName(), QIcon(QStringLiteral("/usr/share/pixmaps/file-rewind.png"))));
     MainWindow window(parser);
     window.show();
     return QApplication::exec();

@@ -1,18 +1,18 @@
-.TH RESTORE-GUI 1 "December 2026" "MX Linux" "User Commands"
+.TH FILE-REWIND 1 "December 2026" "MX Linux" "User Commands"
 .SH NAME
-restore-gui \- save folder checkpoints and restore earlier versions of files
+file-rewind \- save folder checkpoints and restore earlier versions of files
 .SH SYNOPSIS
-.B restore-gui
+.B file-rewind
 .RI [ path ]
 .br
-.B restore-gui \-\-auto-checkpoint
+.B file-rewind \-\-auto-checkpoint
 .I folder
 .RB [ \-\-store
 .IR store ]
 .br
-.B restore-gui \-\-remind
+.B file-rewind \-\-remind
 .SH DESCRIPTION
-.B restore-gui
+.B file-rewind
 opens a window for saving checkpoints, comparing changes and restoring files.
 Pass a folder to open it, or a file in a protected folder to see its saved
 versions.
@@ -44,5 +44,5 @@ saved with omissions, or 3 if no new checkpoint was made and some items
 could not be saved.
 .SH FILES
 .TP
-.I /usr/share/doc/restore-gui/help.html
+.I /usr/share/doc/file-rewind/help.html
 User guide.

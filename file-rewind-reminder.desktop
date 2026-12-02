@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Restore GUI reminder
+Name=File Rewind reminder
 Comment=Reminds you when a protected folder has unsaved changes and its last checkpoint is at least a week old
-Exec=restore-gui --remind
-Icon=restore-gui
+Exec=file-rewind --remind
+Icon=file-rewind
 Terminal=false
 NoDisplay=true

@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=Earlier versions (Restore GUI)
+Name=Earlier versions (File Rewind)
 Comment=See and bring back earlier versions of this file or folder
-Exec=restore-gui %f
-Icon=restore-gui
+Exec=file-rewind %f
+Icon=file-rewind
 MimeType=inode/directory;application/octet-stream;

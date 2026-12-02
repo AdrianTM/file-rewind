@@ -2,7 +2,7 @@
 
 ##translate desktop file strings to appropriate po file
 
-RESOURCE="$(basename $(dirname $(pwd)))-desktop"
+RESOURCE="file-rewind-desktop"
 echo $RESOURCE
 [ -f uploadlist.txt ] && rm uploadlist.txt
 [ -f errorcheck.txt ] && rm errorcheck.txt

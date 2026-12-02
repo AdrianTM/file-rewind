@@ -1,6 +1,6 @@
 #!/bin/bash
 # **********************************************************************
-# * Privileged helper for restore-gui, started through pkexec.
+# * Privileged helper for file-rewind, started through pkexec.
 # *
 # * It does NOT run arbitrary commands. It performs a fixed set of
 # * checkpoint operations on system folders, validates every argument and
@@ -27,7 +27,7 @@
 # *
 # * Only the exact git command lines the program produces are accepted (see GIT_FORMS).
 # *
-# * STORE is /var/lib/restore-gui/NAME.git (bound to FOLDER by its
+# * STORE is /var/lib/file-rewind/NAME.git (bound to FOLDER by its
 # * configuration) or FOLDER/.git (made by older versions).
 # *
 # * Trust rule: git reads its configuration from the store, and that can make
@@ -44,24 +44,24 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 GIT=/usr/bin/git
 FIND=/usr/bin/find
-SYSTEM_STORE=/var/lib/restore-gui
-CRON_FILE=/etc/cron.d/restore-gui
-PROGRAM=/usr/bin/restore-gui
+SYSTEM_STORE=/var/lib/file-rewind
+CRON_FILE=/etc/cron.d/file-rewind
+PROGRAM=/usr/bin/file-rewind
 TRUSTED_UID=0
 LOCK_WAIT=20 # seconds
 
 # Locations can be redirected only for tests: not as root and not through pkexec
 # (pkexec clears the environment, so a caller can't set these)
-if [[ -z ${PKEXEC_UID:-} && $(id -u) != 0 && -n ${RESTORE_GUI_HELPER_TEST_ROOT:-} ]]; then
-    SYSTEM_STORE=$RESTORE_GUI_HELPER_TEST_ROOT/var-lib-restore-gui
-    CRON_FILE=$RESTORE_GUI_HELPER_TEST_ROOT/cron.d/restore-gui
-    PROGRAM=$RESTORE_GUI_HELPER_TEST_ROOT/restore-gui
+if [[ -z ${PKEXEC_UID:-} && $(id -u) != 0 && -n ${FILE_REWIND_HELPER_TEST_ROOT:-} ]]; then
+    SYSTEM_STORE=$FILE_REWIND_HELPER_TEST_ROOT/var-lib-file-rewind
+    CRON_FILE=$FILE_REWIND_HELPER_TEST_ROOT/cron.d/file-rewind
+    PROGRAM=$FILE_REWIND_HELPER_TEST_ROOT/file-rewind
     TRUSTED_UID=$(id -u)
-    LOCK_WAIT=${RESTORE_GUI_HELPER_TEST_LOCK_WAIT:-$LOCK_WAIT}
+    LOCK_WAIT=${FILE_REWIND_HELPER_TEST_LOCK_WAIT:-$LOCK_WAIT}
 fi
 
 die() {
-    printf 'restore-gui helper: %s\n' "$*" >&2
+    printf 'file-rewind helper: %s\n' "$*" >&2
     exit 3
 }
 
@@ -186,7 +186,7 @@ require_trusted_store() {
     fi
     if [[ $KIND == central ]]; then
         # Byte-exact comparison (command substitution would drop trailing line breaks)
-        "$GIT" config --file "$STORE/config" -z --get restore-gui.folder | cmp -s - <(printf '%s\0' "$FOLDER") \
+        "$GIT" config --file "$STORE/config" -z --get file-rewind.folder | cmp -s - <(printf '%s\0' "$FOLDER") \
             || die "the checkpoint store belongs to another folder"
     fi
 }
@@ -256,8 +256,8 @@ git_command() {
 # following argument before "--" is reduced to a placeholder ({REV}, {SRC}, {BLOB}, {FMT_C},
 # {FMT_H}; braces can't occur in a kept argument) or kept as is. The result must be one of these
 # forms, and the number of paths after "--" must fit: none, one, some (1 or more), any.
-LOG_FORMAT_CHECKPOINTS='--format=%H%x1f%at%x1f%s%x1f%(trailers:key=Restore-GUI-Kind,valueonly,separator=)'
-LOG_FORMAT_HISTORY='--format=%x1e%H%x1f%at%x1f%s%x1f%(trailers:key=Restore-GUI-Kind,valueonly,separator=)%x1f'
+LOG_FORMAT_CHECKPOINTS='--format=%H%x1f%at%x1f%s%x1f%(trailers:key=File-Rewind-Kind,valueonly,separator=)'
+LOG_FORMAT_HISTORY='--format=%x1e%H%x1f%at%x1f%s%x1f%(trailers:key=File-Rewind-Kind,valueonly,separator=)%x1f'
 git_form_arity() {
     case $1 in
     "rev-parse --git-dir" | "rev-parse -q --verify {REV}") echo none ;;
@@ -280,7 +280,7 @@ git_form_arity() {
     "commit -q --no-verify --cleanup=whitespace -F - --") echo some ;;
     "commit -q --no-verify --cleanup=whitespace -F - --allow-empty --") echo some ;;
     "update-index --add -z --stdin" | "update-index --force-remove -z --stdin") echo none ;;
-    "notes --ref=restore-gui-meta show {REV}") echo none ;;
+    "notes --ref=file-rewind-meta show {REV}") echo none ;;
     *) return 1 ;;
     esac
 }
@@ -331,7 +331,7 @@ op_git() {
     arity=$(git_form_arity "$form") || die "git command not allowed: $form"
     if [[ ! -d $FOLDER ]]; then # a deleted folder: nothing that uses a work tree
         case $form in
-        rev-parse* | log* | ls-tree* | cat-file* | count-objects* | "notes --ref=restore-gui-meta show"*) ;;
+        rev-parse* | log* | ls-tree* | cat-file* | count-objects* | "notes --ref=file-rewind-meta show"*) ;;
         *) die "the folder does not exist" ;;
         esac
     fi
@@ -378,7 +378,7 @@ op_compare() (
     require_trusted_store
     git_command
     "${GITCMD[@]}" merge-base --is-ancestor "$rev" HEAD || die "unknown checkpoint"
-    scratch=$(mktemp -d -- /tmp/restore-gui-compare.XXXXXXXXXX) || die "cannot prepare comparison"
+    scratch=$(mktemp -d -- /tmp/file-rewind-compare.XXXXXXXXXX) || die "cannot prepare comparison"
     trap 'rm -rf -- "$scratch"' EXIT
     export GIT_INDEX_FILE="$scratch/index"
     local -a compare_git=("${GITCMD[@]}" -c core.splitIndex=false -c core.sparseCheckout=false)
@@ -549,7 +549,7 @@ op_init() { # ignore rules on stdin
     excludes=$(head -c 65536)
     git_command
     "${GITCMD[@]}" init -q --object-format=sha1 || exit
-    "$GIT" config --file "$STORE/config" restore-gui.folder "$FOLDER" || exit
+    "$GIT" config --file "$STORE/config" file-rewind.folder "$FOLDER" || exit
     mkdir -p -- "$STORE/info" && printf '%s\n' "$excludes" >"$STORE/info/exclude"
 }
 
@@ -591,7 +591,7 @@ op_delete() {
 
 # ---- Locking ------------------------------------------------------------------------------
 # One persistent lock file per folder, never removed: whoever holds flock() on it may write the
-# folder's checkpoints. Restore GUI running as root (scheduled checkpoints) flocks the same file.
+# folder's checkpoints. File Rewind running as root (scheduled checkpoints) flocks the same file.
 # The kernel drops the lock when its holder ends, so there is no stale-lock clean-up.
 # The lock belongs to the calling program (PPID): a small holder process keeps it until the
 # program unlocks or exits.
@@ -773,7 +773,7 @@ rewrite_cron_file() {
     fi
     mkdir -p -- "$(dirname -- "$CRON_FILE")"
     # cron ignores file names containing a dot, so the temporary file is never run
-    tmp=$(mktemp "$(dirname -- "$CRON_FILE")/.restore-gui.XXXXXX") || die "cannot write $CRON_FILE"
+    tmp=$(mktemp "$(dirname -- "$CRON_FILE")/.file-rewind.XXXXXX") || die "cannot write $CRON_FILE"
     if ! printf '%s\n' "${lines[@]}" >"$tmp" || ! chmod 0644 -- "$tmp" || ! mv -fT -- "$tmp" "$CRON_FILE"; then
         rm -f -- "$tmp"
         die "cannot write $CRON_FILE"

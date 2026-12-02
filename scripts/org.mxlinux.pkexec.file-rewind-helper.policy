@@ -6,16 +6,16 @@
 
   <vendor>MX Linux</vendor>
   <vendor_url>https://mxlinux.org</vendor_url>
-  <action id="org.mxlinux.pkexec.restore-gui-helper">
-  <message gettext-domain="mx-launcher-l10n">Restore GUI</message>
-    <description>Run Restore GUI</description>
-    <icon_name>restore-gui</icon_name>
+  <action id="org.mxlinux.pkexec.file-rewind-helper">
+  <message gettext-domain="mx-launcher-l10n">File Rewind</message>
+    <description>Run File Rewind</description>
+    <icon_name>file-rewind</icon_name>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/restore-gui/helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/file-rewind/helper</annotate>
   </action>
 
 </policyconfig>

@@ -1,0 +1,33 @@
+Format: 1.8
+Date: Tue, 01 Dec 2026 12:11:39 -0500
+Source: file-rewind
+Binary: file-rewind
+Architecture: source amd64
+Version: 0.26.12
+Distribution: mx
+Urgency: medium
+Maintainer: Adrian <adrian@mxlinux.org>
+Changed-By: Adrian <adrian@mxlinux.org>
+Description:
+ file-rewind - save folder checkpoints and recover earlier file versions
+Changes:
+ file-rewind (0.26.12) mx; urgency=medium
+ .
+   * Rename the application, package and executable to File Rewind.
+   * Install the manual page and place the 64x64 icon in the matching theme
+     directory. Reference Debian's shared GPL-3 license text.
+Checksums-Sha1:
+ a43e100c97128c1d726310f85c44d8a9ca8d75f8 746 file-rewind_0.26.12.dsc
+ e95a9a3262c16a17f154925e70ae52a378df9847 123068 file-rewind_0.26.12.tar.xz
+ e84c7f1b9b0621a1e00e914361d265b78d92b47e 11513 file-rewind_0.26.12_amd64.buildinfo
+ e7beeb4421e4b68b05d807769c348c054c585e47 279552 file-rewind_0.26.12_amd64.deb
+Checksums-Sha256:
+ 9102ceba3cc361a26176952e3912ac8aa99b70243947a28a748774653724b4b4 746 file-rewind_0.26.12.dsc
+ 968899b52da08de8a7a8a9718ac0f0b1b7d83a2c98e8f148bf26c6cbd159587d 123068 file-rewind_0.26.12.tar.xz
+ 462afbb66faf2732aba9ad5eef182978059cbbb4289b1ee959cde9e657af2932 11513 file-rewind_0.26.12_amd64.buildinfo
+ 0dcf4ebdbdbfdb2ea6a7e98a7eade8d4ef930a0d91150c14de289fc3cdcfa3b7 279552 file-rewind_0.26.12_amd64.deb
+Files:
+ 042c14dd509bee308d0aafdb76dae9bf 746 admin optional file-rewind_0.26.12.dsc
+ 09e1a2fe4736f870ac1c98ce1f99340b 123068 admin optional file-rewind_0.26.12.tar.xz
+ 7cdac367245829685bd8b28aa4b73a44 11513 admin optional file-rewind_0.26.12_amd64.buildinfo
+ 14d37f58cd75850f7476396316d30981 279552 admin optional file-rewind_0.26.12_amd64.deb

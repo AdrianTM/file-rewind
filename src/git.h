@@ -76,8 +76,8 @@ struct FileVersion {
 // Keeps checkpoints of one folder in a git repository.
 //
 // New folders use a repository in a central store outside the folder:
-//   ~/.local/share/restore-gui/<name>-<hash>.git   (folders the user can write)
-//   /var/lib/restore-gui/<name>-<hash>.git         (system folders, run through pkexec)
+//   ~/.local/share/file-rewind/<name>-<hash>.git   (folders the user can write)
+//   /var/lib/file-rewind/<name>-<hash>.git         (system folders, run through pkexec)
 // Folders that already contain a .git directory (made by older versions of
 // this program, or a Git project) use that repository and its current branch.
 class TestGit;
@@ -216,7 +216,7 @@ private:
     CmdResult git(const QStringList &args, const QByteArray &input = {}, const QString &temporaryIndex = {},
                   bool appendInputPaths = false);
     CmdResult compareSaved(const QString &id, const QStringList &files, const QByteArray &pathsForStats = {});
-    // Only one Restore GUI process (window, scheduled job, reminder) writes to a store at a time
+    // Only one File Rewind process (window, scheduled job, reminder) writes to a store at a time
     bool lockStore();
     void unlockStore();
     struct StoreLock {

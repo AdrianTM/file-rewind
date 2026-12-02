@@ -36,7 +36,7 @@ QString testHelper;
 
 QString helperPath()
 {
-    return QStringLiteral("/usr/lib/restore-gui/helper");
+    return QStringLiteral("/usr/lib/file-rewind/helper");
 }
 } // namespace
 

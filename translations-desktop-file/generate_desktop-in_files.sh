@@ -2,7 +2,6 @@
 
 ##translate desktop file strings to appropriate po file
 
-RESOURCE="$(basename $(dirname $(pwd)))-desktop"
 echo $RESOURCE
 
 LIST="../*.desktop"

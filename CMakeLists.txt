@@ -4,20 +4,20 @@
 # * Authors: Adrian
 # *          MX Linux <http://mxlinux.org>
 # *
-# * This file is part of restore-gui.
+# * This file is part of file-rewind.
 # *
-# * restore-gui is free software: you can redistribute it and/or modify
+# * file-rewind is free software: you can redistribute it and/or modify
 # * it under the terms of the GNU General Public License as published by
 # * the Free Software Foundation, either version 3 of the License, or
 # * (at your option) any later version.
 # *
-# * restore-gui is distributed in the hope that it will be useful,
+# * file-rewind is distributed in the hope that it will be useful,
 # * but WITHOUT ANY WARRANTY; without even the implied warranty of
 # * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 # * GNU General Public License for more details.
 # *
 # * You should have received a copy of the GNU General Public License
-# * along with restore-gui.  If not, see <http://www.gnu.org/licenses/>.
+# * along with file-rewind.  If not, see <http://www.gnu.org/licenses/>.
 # **********************************************************************/
 
 cmake_minimum_required(VERSION 3.16)
@@ -35,9 +35,9 @@ if(NOT DPKG_RESULT EQUAL 0)
     message(FATAL_ERROR "Failed to get version from debian/changelog using dpkg-parsechangelog")
 endif()
 
-project(restore-gui
+project(file-rewind
     VERSION ${PROJECT_VERSION_FROM_CHANGELOG}
-    DESCRIPTION "Restore GUI - Git-based checkpoint and restore utility"
+    DESCRIPTION "File Rewind - Git-based checkpoint and restore utility"
     LANGUAGES CXX
 )
 
@@ -115,14 +115,14 @@ set(RESOURCE_FILES
 file(GLOB TRANSLATION_FILES "translations/*.ts")
 
 # Create the executable
-add_executable(restore-gui
+add_executable(file-rewind
     ${SOURCES}
     ${HEADERS}
     ${RESOURCE_FILES}
 )
 
 # Link Qt6 libraries
-target_link_libraries(restore-gui
+target_link_libraries(file-rewind
     Qt6::Core
     Qt6::DBus
     Qt6::Gui
@@ -130,7 +130,7 @@ target_link_libraries(restore-gui
 )
 
 # Set compiler flags
-target_compile_options(restore-gui PRIVATE
+target_compile_options(file-rewind PRIVATE
     -Wpedantic
     -pedantic
     -Werror=return-type
@@ -141,13 +141,13 @@ target_compile_options(restore-gui PRIVATE
 
 # Add compiler-specific flags
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR USE_CLANG)
-    target_compile_options(restore-gui PRIVATE -Werror=return-stack-address)
+    target_compile_options(file-rewind PRIVATE -Werror=return-stack-address)
 else()
-    target_compile_options(restore-gui PRIVATE -Werror=return-local-addr)
+    target_compile_options(file-rewind PRIVATE -Werror=return-local-addr)
 endif()
 
 # Set compile definitions
-target_compile_definitions(restore-gui PRIVATE
+target_compile_definitions(file-rewind PRIVATE
     QT_DEPRECATED_WARNINGS
     QT_DISABLE_DEPRECATED_BEFORE=0x060000
     VERSION="${PROJECT_VERSION}"
@@ -155,21 +155,21 @@ target_compile_definitions(restore-gui PRIVATE
 
 # Release-specific optimizations
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
-    target_compile_definitions(restore-gui PRIVATE NDEBUG)
-    target_compile_options(restore-gui PRIVATE -O3)
+    target_compile_definitions(file-rewind PRIVATE NDEBUG)
+    target_compile_options(file-rewind PRIVATE -O3)
 
     # Add LTO - different flags for different compilers
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR USE_CLANG)
-        target_compile_options(restore-gui PRIVATE -flto=thin)
-        target_link_options(restore-gui PRIVATE -flto=thin)
+        target_compile_options(file-rewind PRIVATE -flto=thin)
+        target_link_options(file-rewind PRIVATE -flto=thin)
     else()
-        target_compile_options(restore-gui PRIVATE -flto=auto)
-        target_link_options(restore-gui PRIVATE -flto=auto)
+        target_compile_options(file-rewind PRIVATE -flto=auto)
+        target_link_options(file-rewind PRIVATE -flto=auto)
     endif()
 endif()
 
 # Handle translations
-qt6_add_translations(restore-gui
+qt6_add_translations(file-rewind
     TS_FILES ${TRANSLATION_FILES}
     LRELEASE_OPTIONS -compress -nounfinished -removeidentical -silent
     QM_FILES_OUTPUT_VARIABLE qm_files
@@ -186,34 +186,34 @@ if(BUILD_TESTING)
     target_include_directories(test_git PRIVATE src)
     target_compile_definitions(test_git PRIVATE HELPER_PATH="${CMAKE_SOURCE_DIR}/scripts/helper"
                                                 SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-                                                RESTORE_GUI_BINARY="$<TARGET_FILE:restore-gui>")
-    add_dependencies(test_git restore-gui)
+                                                FILE_REWIND_BINARY="$<TARGET_FILE:file-rewind>")
+    add_dependencies(test_git file-rewind)
     target_link_libraries(test_git Qt6::Widgets Qt6::DBus Qt6::Test)
     add_test(NAME test_git COMMAND test_git)
 endif()
 
 # Set target properties
-set_target_properties(restore-gui PROPERTIES
-    OUTPUT_NAME "restore-gui"
+set_target_properties(file-rewind PROPERTIES
+    OUTPUT_NAME "file-rewind"
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
 )
 
 install(CODE [[
     if(NOT CMAKE_INSTALL_PREFIX STREQUAL "/usr")
-        message(FATAL_ERROR "Restore GUI needs the system layout. Install with --prefix /usr and use DESTDIR to stage it.")
+        message(FATAL_ERROR "File Rewind needs the system layout. Install with --prefix /usr and use DESTDIR to stage it.")
     endif()
 ]])
-install(TARGETS restore-gui RUNTIME DESTINATION bin)
-install(PROGRAMS scripts/helper DESTINATION lib/restore-gui)
-install(FILES scripts/org.mxlinux.pkexec.restore-gui-helper.policy DESTINATION share/polkit-1/actions)
-install(FILES ${qm_files} DESTINATION share/restore-gui/locale)
-install(FILES docs/help.html docs/license.html debian/changelog DESTINATION share/doc/restore-gui)
-install(FILES docs/restore-gui.1 DESTINATION share/man/man1)
-install(FILES restore-gui.desktop DESTINATION share/applications)
-install(FILES restore-gui-thunar-sendto.desktop DESTINATION share/Thunar/sendto)
-install(FILES restore-gui-dolphin-servicemenu.desktop DESTINATION share/kio/servicemenus)
-install(FILES restore-gui.png DESTINATION share/pixmaps)
-install(FILES restore-gui.png DESTINATION share/icons/hicolor/64x64/apps)
-install(FILES restore-gui.svg DESTINATION share/icons/hicolor/scalable/apps)
-install(FILES restore-gui.conf DESTINATION /etc)
-install(FILES restore-gui-reminder.desktop DESTINATION /etc/xdg/autostart)
+install(TARGETS file-rewind RUNTIME DESTINATION bin)
+install(PROGRAMS scripts/helper DESTINATION lib/file-rewind)
+install(FILES scripts/org.mxlinux.pkexec.file-rewind-helper.policy DESTINATION share/polkit-1/actions)
+install(FILES ${qm_files} DESTINATION share/file-rewind/locale)
+install(FILES docs/help.html docs/license.html debian/changelog DESTINATION share/doc/file-rewind)
+install(FILES docs/file-rewind.1 DESTINATION share/man/man1)
+install(FILES file-rewind.desktop DESTINATION share/applications)
+install(FILES file-rewind-thunar-sendto.desktop DESTINATION share/Thunar/sendto)
+install(FILES file-rewind-dolphin-servicemenu.desktop DESTINATION share/kio/servicemenus)
+install(FILES file-rewind.png DESTINATION share/pixmaps)
+install(FILES file-rewind.png DESTINATION share/icons/hicolor/64x64/apps)
+install(FILES file-rewind.svg DESTINATION share/icons/hicolor/scalable/apps)
+install(FILES file-rewind.conf DESTINATION /etc)
+install(FILES file-rewind-reminder.desktop DESTINATION /etc/xdg/autostart)

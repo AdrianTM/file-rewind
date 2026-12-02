@@ -6,20 +6,20 @@
 # * Authors: Adrian
 # *          MX Linux <http://mxlinux.org>
 # *
-# * This file is part of restore-gui.
+# * This file is part of file-rewind.
 # *
-# * restore-gui is free software: you can redistribute it and/or modify
+# * file-rewind is free software: you can redistribute it and/or modify
 # * it under the terms of the GNU General Public License as published by
 # * the Free Software Foundation, either version 3 of the License, or
 # * (at your option) any later version.
 # *
-# * restore-gui is distributed in the hope that it will be useful,
+# * file-rewind is distributed in the hope that it will be useful,
 # * but WITHOUT ANY WARRANTY; without even the implied warranty of
 # * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 # * GNU General Public License for more details.
 # *
 # * You should have received a copy of the GNU General Public License
-# * along with restore-gui.  If not, see <http://www.gnu.org/licenses/>.
+# * along with file-rewind.  If not, see <http://www.gnu.org/licenses/>.
 # **********************************************************************/
 
 set -e
@@ -157,7 +157,7 @@ if [ "$DEBIAN_BUILD" = true ]; then
     echo "Cleaning build directory and debian artifacts..."
     rm -rf "$BUILD_DIR"
     rm -f debian/*.debhelper.log debian/*.substvars debian/files
-    rm -rf debian/.debhelper/ debian/restore-gui/ obj-*/
+    rm -rf debian/.debhelper/ debian/file-rewind/ obj-*/
     rm -f translations/*.qm src/version.h
 
     echo "Debian package build completed!"
@@ -170,7 +170,7 @@ if [ "$CLEAN" = true ]; then
     echo "Cleaning build directory and debian artifacts..."
     rm -rf "$BUILD_DIR"
     rm -f debian/*.debhelper.log debian/*.substvars debian/files
-    rm -rf debian/.debhelper/ debian/restore-gui/ obj-*/
+    rm -rf debian/.debhelper/ debian/file-rewind/ obj-*/
     rm -f translations/*.qm src/version.h
     # This version's own debuild logs in the parent folder, by exact name (its packages stay)
     package_names
@@ -203,4 +203,4 @@ echo "Building project with Ninja..."
 cmake --build "$BUILD_DIR" --parallel
 
 echo "Build completed successfully!"
-echo "Executable: $BUILD_DIR/restore-gui"
+echo "Executable: $BUILD_DIR/file-rewind"

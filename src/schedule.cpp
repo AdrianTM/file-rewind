@@ -35,7 +35,7 @@
 
 namespace
 {
-QString systemCronFile = QStringLiteral("/etc/cron.d/restore-gui");
+QString systemCronFile = QStringLiteral("/etc/cron.d/file-rewind");
 QString userCrontab = QStringLiteral("crontab");
 
 // Single-quote for the shell that cron uses; '%' is special to cron
@@ -172,7 +172,7 @@ bool readLines(bool system, QStringList *lines, QString *error = nullptr, bool n
 
 void Schedule::setSystemCronFileForTesting(const QString &path)
 {
-    systemCronFile = path.isEmpty() ? QStringLiteral("/etc/cron.d/restore-gui") : path;
+    systemCronFile = path.isEmpty() ? QStringLiteral("/etc/cron.d/file-rewind") : path;
 }
 
 void Schedule::setUserCrontabForTesting(const QString &program)

@@ -1,9 +1,9 @@
-# Restore GUI
+# File Rewind
 
-A Qt6-based application for managing Git-based checkpoints and restoring functionality. Provides a user-friendly graphical interface to create snapshots and restore files using Git's underlying functionality without requiring Git knowledge.
+Save folder checkpoints automatically and bring back earlier versions of your files.
 
-[![latest packaged version(s)](https://repology.org/badge/latest-versions/restore-gui.svg)](https://repology.org/project/restore-gui/versions)
-[![build result](https://build.opensuse.org/projects/home:mx-packaging/packages/restore-gui/badge.svg?type=default)](https://software.opensuse.org//download.html?project=home%3Amx-packaging&package=restore-gui)
+[![latest packaged version(s)](https://repology.org/badge/latest-versions/file-rewind.svg)](https://repology.org/project/file-rewind/versions)
+[![build result](https://build.opensuse.org/projects/home:mx-packaging/packages/file-rewind/badge.svg?type=default)](https://software.opensuse.org//download.html?project=home%3Amx-packaging&package=file-rewind)
 
 ## Features
 
@@ -12,10 +12,10 @@ A Qt6-based application for managing Git-based checkpoints and restoring functio
 - **Compare and peek**: view the changed lines of a text file, or open the old version of any file without restoring it
 - **Find a file**: search everything ever saved, including deleted files, and see every version of one file
 - **Reminders**: at login, a notification offers to save a protected folder if it has unsaved changes
-  and its last checkpoint is at least a week old (`restore-gui --remind`, started from `/etc/xdg/autostart`;
+  and its last checkpoint is at least a week old (`file-rewind --remind`, started from `/etc/xdg/autostart`;
   can be turned off in the ⋮ menu)
-- **File manager integration**: "Earlier versions (Restore GUI)" in Thunar's Send To menu and Dolphin's context menu;
-  `restore-gui <file>` opens the versions of that file
+- **File manager integration**: "Earlier versions (File Rewind)" in Thunar's Send To menu and Dolphin's context menu;
+  `file-rewind <file>` opens the versions of that file
 - **Restore that can always be undone**: restore single files or the whole folder; the current state is saved first and an Undo button is offered
 - **Deleted folders can come back**: checkpoints are stored outside the folder
 - **No Git knowledge or setup**: no name/e-mail prompts, no Git terms in the interface
@@ -65,22 +65,22 @@ debuild -us -uc
 On MX Linux and compatible Debian-based systems:
 ```bash
 sudo apt update
-sudo apt install restore-gui
+sudo apt install file-rewind
 ```
 
 ## Usage
 
-1. Launch the application from the application menu, or run `restore-gui [folder or file]` in a terminal
+1. Launch the application from the application menu, or run `file-rewind [folder or file]` in a terminal
 2. Choose a folder and create the first checkpoint
 3. Create more checkpoints whenever you like (Ctrl+S), or turn on automatic checkpoints
 4. Select a checkpoint in the history to see what changed, compare files, open old versions, or restore
 
-See `docs/help.html` (installed to `/usr/share/doc/restore-gui/help.html`) for the user guide.
+See `docs/help.html` (installed to `/usr/share/doc/file-rewind/help.html`) for the user guide.
 
 ### Where checkpoints are stored
 
-- Folders you can write to: `~/.local/share/restore-gui/<name>-<hash>.git`
-- System folders: `/var/lib/restore-gui/<name>-<hash>.git` (mode 0700, managed through pkexec)
+- Folders you can write to: `~/.local/share/file-rewind/<name>-<hash>.git`
+- System folders: `/var/lib/file-rewind/<name>-<hash>.git` (mode 0700, managed through pkexec)
 - Folders that already contain a `.git` directory (for example created by older versions) keep using it
 
 Each store is an ordinary Git repository whose work tree is the folder, so it can be inspected with
@@ -88,8 +88,8 @@ Each store is an ordinary Git repository whose work tree is the folder, so it ca
 
 ### Automatic checkpoints
 
-Scheduled checkpoints are cron entries (user crontab, or `/etc/cron.d/restore-gui` for system folders) that run
-`restore-gui --auto-checkpoint <folder>`, which saves a checkpoint only when something changed.
+Scheduled checkpoints are cron entries (user crontab, or `/etc/cron.d/file-rewind` for system folders) that run
+`file-rewind --auto-checkpoint <folder>`, which saves a checkpoint only when something changed.
 
 **Note**: If you need more advanced Git options, use Git directly or other Git GUI programs.
 
@@ -136,5 +136,5 @@ See [LICENSE](LICENSE) for the full license text.
 ## Links
 
 - [MX Linux](http://mxlinux.org)
-- [Source Repository](https://github.com/AdrianTM/restore-gui)
-- [Issue Tracker](https://github.com/AdrianTM/restore-gui/issues)
+- [Source Repository](https://github.com/AdrianTM/file-rewind)
+- [Issue Tracker](https://github.com/AdrianTM/file-rewind/issues)

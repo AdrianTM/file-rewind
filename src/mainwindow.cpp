@@ -189,7 +189,7 @@ QString primaryStyle()
 MainWindow::MainWindow(const QCommandLineParser &argParser, QWidget *parent)
     : QMainWindow(parent)
 {
-    setWindowTitle(tr("Restore GUI"));
+    setWindowTitle(tr("File Rewind"));
     buildUi();
     setupShortcuts();
 
@@ -336,7 +336,7 @@ QWidget *MainWindow::buildWelcomePage()
     title->setWordWrap(true);
     layout->addWidget(title);
 
-    auto *text = new QLabel(tr("Choose a folder, for example your Documents. Restore GUI saves checkpoints of it: "
+    auto *text = new QLabel(tr("Choose a folder, for example your Documents. File Rewind saves checkpoints of it: "
                                "copies of every file at a moment in time. Later you can see what changed and bring "
                                "back earlier versions, even of files you deleted."),
                             box);
@@ -2085,7 +2085,7 @@ void MainWindow::deleteAllCheckpoints()
     if (!Schedule::set(git.folder(), git.gitDir(), systemFolder(), Schedule::Frequency::Off, &error)) {
         setBusy(false);
         QMessageBox problem(QMessageBox::Warning, tr("Checkpoints kept"),
-                            tr("The checkpoints were kept because Restore GUI could not verify that "
+                            tr("The checkpoints were kept because File Rewind could not verify that "
                                "automatic checkpoints are off for this folder."), QMessageBox::Ok, this);
         problem.setDetailedText(error);
         problem.exec();
@@ -2105,24 +2105,24 @@ void MainWindow::deleteAllCheckpoints()
 
 void MainWindow::showHelp()
 {
-    QString path = QStringLiteral("/usr/share/doc/restore-gui/help.html");
+    QString path = QStringLiteral("/usr/share/doc/file-rewind/help.html");
     const QString local = QCoreApplication::applicationDirPath() + QStringLiteral("/../docs/help.html");
     if (!QFile::exists(path) && QFile::exists(local)) {
         path = QFileInfo(local).canonicalFilePath();
     }
-    displayDoc(path, tr("%1 Help").arg(tr("Restore GUI")));
+    displayDoc(path, tr("%1 Help").arg(tr("File Rewind")));
 }
 
 void MainWindow::showAbout()
 {
     displayAboutMsgBox(
-        tr("About %1").arg(tr("Restore GUI")),
-        R"(<p align="center"><b><h2>Restore GUI</h2></b></p><p align="center">)" + tr("Version: ")
+        tr("About %1").arg(tr("File Rewind")),
+        R"(<p align="center"><b><h2>File Rewind</h2></b></p><p align="center">)" + tr("Version: ")
             + QApplication::applicationVersion() + "</p><p align=\"center\"><h3>"
-            + tr("Keep checkpoints of a folder and bring back earlier versions of your files.")
+            + tr("Save folder checkpoints automatically and bring back earlier versions of your files.")
             + R"(</h3></p><p align="center"><a href="http://mxlinux.org">http://mxlinux.org</a><br /></p><p align="center">)"
             + tr("Copyright (c) MX Linux") + "<br /><br /></p>",
-        QStringLiteral("/usr/share/doc/restore-gui/license.html"), tr("%1 License").arg(tr("Restore GUI")));
+        QStringLiteral("/usr/share/doc/file-rewind/license.html"), tr("%1 License").arg(tr("File Rewind")));
 }
 
 void MainWindow::changeEvent(QEvent *event)

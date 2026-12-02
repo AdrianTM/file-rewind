@@ -55,7 +55,7 @@ void displayAboutMsgBox(const QString &title, const QString &message, const QStr
 
         auto *text = new QTextEdit(changelog);
         text->setReadOnly(true);
-        QFile file(QStringLiteral("/usr/share/doc/restore-gui/changelog"));
+        QFile file(QStringLiteral("/usr/share/doc/file-rewind/changelog"));
         if (file.open(QIODevice::ReadOnly)) {
             text->setPlainText(QString::fromUtf8(file.readAll()));
         } else {

@@ -1,10 +1,10 @@
 [Desktop Entry]
-Name=Restore GUI
-Comment=Keep checkpoints of a folder and bring back earlier versions of your files
+Name=File Rewind
+Comment=Save folder checkpoints automatically and bring back earlier versions of your files
 Keywords=undo;restore;backup;checkpoint;snapshot;version;history;recover;deleted;
-Exec=restore-gui %f
+Exec=file-rewind %f
 Terminal=false
 Type=Application
-Icon=restore-gui
+Icon=file-rewind
 Categories=GNOME;GTK;System;
 NoDisplay=false

@@ -4,8 +4,8 @@
 <context>
     <name>MainWindow</name>
     <message>
-        <location filename="../mainwindow.ui" line="14"/>
-        <source>Program_Name</source>
+        <location filename="../src/mainwindow.cpp" line="192"/>
+        <source>File Rewind</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -92,11 +92,6 @@
     <message>
         <location filename="../mainwindow.cpp" line="153"/>
         <source>Cancel</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <location filename="../mainwindow.cpp" line="173"/>
-        <source>Restore Gui</source>
         <translation type="unfinished"></translation>
     </message>
 </context>

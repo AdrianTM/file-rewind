@@ -155,7 +155,7 @@ void Reminder::check()
     }
     notificationId = notify(summary, body,
                             {QStringLiteral("save"), tr("Save checkpoint now"), QStringLiteral("default"),
-                             tr("Open Restore GUI")});
+                             tr("Open File Rewind")});
     if (notificationId == 0) {
         QCoreApplication::quit();
         return;
@@ -175,9 +175,9 @@ uint Reminder::notify(const QString &summary, const QString &body, const QString
     if (!notifications.isValid()) {
         return 0;
     }
-    const QVariantMap hints {{QStringLiteral("desktop-entry"), QStringLiteral("restore-gui")}};
+    const QVariantMap hints {{QStringLiteral("desktop-entry"), QStringLiteral("file-rewind")}};
     const QDBusReply<uint> reply
-        = notifications.call(QStringLiteral("Notify"), tr("Restore GUI"), uint(0), QStringLiteral("restore-gui"),
+        = notifications.call(QStringLiteral("Notify"), tr("File Rewind"), uint(0), QStringLiteral("file-rewind"),
                              summary, body, actions, hints, int(-1));
     return reply.isValid() ? reply.value() : 0;
 }
@@ -251,7 +251,7 @@ void Reminder::saveCheckpoints()
                           : !saved.isEmpty()      ? tr("Checkpoint saved")
                                                   : tr("No checkpoint was needed");
     if (!failed.isEmpty() || !incomplete.isEmpty()) {
-        lines << tr("Open Restore GUI and create a checkpoint there to see the details.");
+        lines << tr("Open File Rewind and create a checkpoint there to see the details.");
     }
     notify(title, lines.join('\n'), {});
 }
