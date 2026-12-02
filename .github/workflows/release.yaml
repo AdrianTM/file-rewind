@@ -1,0 +1,64 @@
+name: Create Release
+
+on:
+  push:
+    tags-ignore:
+      - '*arch*'
+      - '*Arch*'
+      - '*ARCH*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish and build
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Read release notes from the Debian changelog
+        run: dpkg-parsechangelog --show-field Changes > "$RUNNER_TEMP/release-notes"
+
+      - name: Create Release
+        uses: ncipollo/release-action@v1
+        with:
+          tag: ${{ env.RELEASE_TAG }}
+          name: Release ${{ env.RELEASE_TAG }}
+          bodyFile: ${{ runner.temp }}/release-notes
+          allowUpdates: true
+          omitBodyDuringUpdate: true
+
+      - name: Trigger OBS workflow
+        env:
+          OBS_WORKFLOW_TOKEN: ${{ secrets.OBS_WORKFLOW_TOKEN }}
+        run: |
+          if [[ -z "$OBS_WORKFLOW_TOKEN" ]]; then
+            echo "::error::Missing OBS_WORKFLOW_TOKEN repository secret"
+            exit 1
+          fi
+
+          payload="$GITHUB_EVENT_PATH"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            payload="$RUNNER_TEMP/obs-event.json"
+            jq --arg ref "refs/tags/$RELEASE_TAG" --arg commit "$(git rev-parse HEAD)" \
+              '. + {ref: $ref, before: ("0" * 40), after: $commit, created: true, deleted: false}' \
+              "$GITHUB_EVENT_PATH" > "$payload"
+          fi
+          curl --fail-with-body --show-error --silent --request POST \
+            --header "Authorization: Token $OBS_WORKFLOW_TOKEN" \
+            --header "X-GitHub-Event: push" \
+            --header "Content-Type: application/json" \
+            --data-binary "@$payload" \
+            https://api.opensuse.org/trigger/workflow
