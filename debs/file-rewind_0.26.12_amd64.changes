@@ -19,17 +19,17 @@ Changes:
    * Install the manual page and place the 64x64 icon in the matching theme
      directory. Reference Debian's shared GPL-3 license text.
 Checksums-Sha1:
- e58ec464e75ee098dce409056477085f4d584f26 746 file-rewind_0.26.12.dsc
- 76928602bb2865d039ef9828dcee372281af5a81 125860 file-rewind_0.26.12.tar.xz
- 356f28d132244264d92f20e516149f1800fa8863 11513 file-rewind_0.26.12_amd64.buildinfo
- ac9b0e49a4317e7e9d21c3c2b62e41f6370ff194 284684 file-rewind_0.26.12_amd64.deb
+ 08c9c425d8515a5e25c311886236c5f66932d3c6 746 file-rewind_0.26.12.dsc
+ 967696f1203ca3b0db46ce1119877bdcd0479779 136456 file-rewind_0.26.12.tar.xz
+ e5cb09e2807fb193c9ece01006fa966b31249d58 11479 file-rewind_0.26.12_amd64.buildinfo
+ 038f038937dee39c645c8d68aff653b1f6afc9a4 287648 file-rewind_0.26.12_amd64.deb
 Checksums-Sha256:
- e25edb7ea719b6d0185913330e97c95dee3b7c4d05d5b2b1fc35992d28435d45 746 file-rewind_0.26.12.dsc
- 621b02650ce898c0c4c10b951bbc55fcab21f578c87c153ead672ac468207943 125860 file-rewind_0.26.12.tar.xz
- f6d1c9f8d7cfd1bba34a0c8e0d0e9e6d39f2f5c027259a750f0d0d7323a48e7a 11513 file-rewind_0.26.12_amd64.buildinfo
- 3de16f2f0f0fc93592343709730c79d470e7872cf81dfaee5f6023bc80dbe393 284684 file-rewind_0.26.12_amd64.deb
+ 86311f2497a2e7524f0f4623e595e55093074acb9be9594e0176a5008ad9faa3 746 file-rewind_0.26.12.dsc
+ 833beb3f93c8c712df80c59e03e34d057fa7eeface16fcc5754fe2689c24af77 136456 file-rewind_0.26.12.tar.xz
+ afb84de7211dfaa607486897e6200380c14c9146b062faa9105120985d3c59ca 11479 file-rewind_0.26.12_amd64.buildinfo
+ 59840786f2ca4130520884d32be4b1a3a1c2ac0456f0148b2e73c54b759b8eba 287648 file-rewind_0.26.12_amd64.deb
 Files:
- 0124ce69ec97df1eca5258c1907d0fb0 746 admin optional file-rewind_0.26.12.dsc
- fb8b83b9184dcda6ca2e5b0db94465ed 125860 admin optional file-rewind_0.26.12.tar.xz
- 16869cfd8cd5cbbcc02275b10cadbf09 11513 admin optional file-rewind_0.26.12_amd64.buildinfo
- 4721bb0e7af4d105713c17e8a547a7da 284684 admin optional file-rewind_0.26.12_amd64.deb
+ f18bda7fbfc507bf4488fc7a8f37800f 746 admin optional file-rewind_0.26.12.dsc
+ b56dcad6bd484c59eba6976107e41884 136456 admin optional file-rewind_0.26.12.tar.xz
+ 9ccd10d839cc5732d85073eb8ce7ac1a 11479 admin optional file-rewind_0.26.12_amd64.buildinfo
+ a6677a6156d11755e970a23f0efaa46f 287648 admin optional file-rewind_0.26.12_amd64.deb

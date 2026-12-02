@@ -11,8 +11,8 @@ Build-Depends: debhelper-compat (= 12), cmake (>= 3.16), ninja-build, qt6-base-d
 Package-List:
  file-rewind deb admin optional arch=any
 Checksums-Sha1:
- 76928602bb2865d039ef9828dcee372281af5a81 125860 file-rewind_0.26.12.tar.xz
+ 967696f1203ca3b0db46ce1119877bdcd0479779 136456 file-rewind_0.26.12.tar.xz
 Checksums-Sha256:
- 621b02650ce898c0c4c10b951bbc55fcab21f578c87c153ead672ac468207943 125860 file-rewind_0.26.12.tar.xz
+ 833beb3f93c8c712df80c59e03e34d057fa7eeface16fcc5754fe2689c24af77 136456 file-rewind_0.26.12.tar.xz
 Files:
- fb8b83b9184dcda6ca2e5b0db94465ed 125860 file-rewind_0.26.12.tar.xz
+ b56dcad6bd484c59eba6976107e41884 136456 file-rewind_0.26.12.tar.xz

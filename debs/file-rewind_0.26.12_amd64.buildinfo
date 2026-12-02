@@ -4,17 +4,17 @@ Binary: file-rewind
 Architecture: amd64 source
 Version: 0.26.12
 Checksums-Md5:
- 0124ce69ec97df1eca5258c1907d0fb0 746 file-rewind_0.26.12.dsc
- 4721bb0e7af4d105713c17e8a547a7da 284684 file-rewind_0.26.12_amd64.deb
+ f18bda7fbfc507bf4488fc7a8f37800f 746 file-rewind_0.26.12.dsc
+ a6677a6156d11755e970a23f0efaa46f 287648 file-rewind_0.26.12_amd64.deb
 Checksums-Sha1:
- e58ec464e75ee098dce409056477085f4d584f26 746 file-rewind_0.26.12.dsc
- ac9b0e49a4317e7e9d21c3c2b62e41f6370ff194 284684 file-rewind_0.26.12_amd64.deb
+ 08c9c425d8515a5e25c311886236c5f66932d3c6 746 file-rewind_0.26.12.dsc
+ 038f038937dee39c645c8d68aff653b1f6afc9a4 287648 file-rewind_0.26.12_amd64.deb
 Checksums-Sha256:
- e25edb7ea719b6d0185913330e97c95dee3b7c4d05d5b2b1fc35992d28435d45 746 file-rewind_0.26.12.dsc
- 3de16f2f0f0fc93592343709730c79d470e7872cf81dfaee5f6023bc80dbe393 284684 file-rewind_0.26.12_amd64.deb
+ 86311f2497a2e7524f0f4623e595e55093074acb9be9594e0176a5008ad9faa3 746 file-rewind_0.26.12.dsc
+ 59840786f2ca4130520884d32be4b1a3a1c2ac0456f0148b2e73c54b759b8eba 287648 file-rewind_0.26.12_amd64.deb
 Build-Origin: Debian
 Build-Architecture: amd64
-Build-Date: Tue, 01 Dec 2026 22:45:22 -0500
+Build-Date: Wed, 02 Dec 2026 00:07:22 -0500
 Build-Tainted-By:
  usr-local-has-programs
 Installed-Build-Depends:
@@ -366,8 +366,6 @@ Installed-Build-Depends:
  xz-utils (= 5.8.1-1+deb13u2),
  zlib1g (= 1:1.3.dfsg+really1.3.1-1+deb13u1)
 Environment:
- DEB_BUILD_OPTIONS="parallel=3"
- LANG="C.UTF-8"
- LC_ALL="C.UTF-8"
- LC_CTYPE="C.UTF-8"
+ DEB_BUILD_OPTIONS="parallel=8"
+ LANG="en_US.UTF-8"
  SOURCE_DATE_EPOCH="1796145099"
