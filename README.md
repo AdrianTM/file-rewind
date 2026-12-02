@@ -5,6 +5,16 @@ Save folder checkpoints automatically and bring back earlier versions of your fi
 [![latest packaged version(s)](https://repology.org/badge/latest-versions/file-rewind.svg)](https://repology.org/project/file-rewind/versions)
 [![build result](https://build.opensuse.org/projects/home:mx-packaging/packages/file-rewind/badge.svg?type=default)](https://software.opensuse.org//download.html?project=home%3Amx-packaging&package=file-rewind)
 
+## Screenshots
+
+Select a checkpoint to see which files have changed, appeared, or been deleted since it was saved.
+
+![The “Seed order ready” checkpoint shows four file changes in the Community garden folder, with planting-plan.txt selected.](docs/screenshots/checkpoint-history.png)
+
+Choose **Compare…** to see how the selected file differs from its saved version.
+
+![The planting plan comparison shows spinach replaced with lettuce and a revised watering schedule.](docs/screenshots/file-comparison.png)
+
 ## Features
 
 - **Checkpoints of any folder**: save the state of all files in a folder, by hand or automatically (hourly, daily, weekly or at startup)
