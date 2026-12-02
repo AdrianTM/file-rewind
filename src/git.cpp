@@ -45,6 +45,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <dirent.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -867,14 +868,68 @@ bool Git::ensureRepo()
 QList<Checkpoint> Git::checkpoints()
 {
     QList<Checkpoint> list;
-    if (!repoExists() || headId().isEmpty()) {
-        return list;
+    readCheckpoints(list);
+    return list;
+}
+
+// A failed first git init can leave an empty personal store that ensureRepo can retry.
+static bool isEmptyStoreDirectory(const QString &path)
+{
+    const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    DIR *dir = ::fdopendir(fd);
+    if (!dir) {
+        ::close(fd);
+        return false;
+    }
+    errno = 0;
+    while (const dirent *entry = ::readdir(dir)) {
+        if (std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0) {
+            ::closedir(dir);
+            return false;
+        }
+    }
+    const bool empty = errno == 0;
+    ::closedir(dir);
+    return empty;
+}
+
+bool Git::readCheckpoints(QList<Checkpoint> &list)
+{
+    list.clear();
+    if (elevate) {
+        const CmdResult probe = git({QStringLiteral("rev-parse"), QStringLiteral("--git-dir")});
+        if (!probe.ok()) {
+            if (probe.exitCode == 1 && probe.err.isEmpty() && probe.out.isEmpty() && !probe.authCancelled) {
+                return true; // helper found no store
+            }
+            setError(probe);
+            return false;
+        }
+    } else {
+        struct stat st {};
+        if (::lstat(QFile::encodeName(repoDir).constData(), &st) != 0) {
+            if (errno == ENOENT) {
+                return true;
+            }
+            error = repoDir + QStringLiteral(": ") + QString::fromLocal8Bit(std::strerror(errno));
+            return false;
+        }
     }
     const CmdResult result = git({QStringLiteral("log"), QStringLiteral("-z"), QStringLiteral("--no-show-signature"),
                                   QStringLiteral("--format=") + logFormat()});
     if (!result.ok()) {
+        // Git distinguishes an unborn branch from a broken HEAD here. The runner fixes LC_ALL=C.
+        static const QRegularExpression unborn(
+            QStringLiteral("\\Afatal: your current branch '[^\\n]+' does not have any commits yet\\n\\z"));
+        if (result.exitCode == 128 && (unborn.match(QString::fromUtf8(result.err)).hasMatch()
+                                       || (!rootMode && !elevate && isEmptyStoreDirectory(repoDir)))) {
+            return true;
+        }
         setError(result);
-        return list;
+        return false;
     }
     const auto records = result.out.split('\0');
     for (const QByteArray &record : records) {
@@ -883,7 +938,7 @@ QList<Checkpoint> Git::checkpoints()
             list.append(parseCheckpoint(fields));
         }
     }
-    return list;
+    return true;
 }
 
 QString Git::logFormat()

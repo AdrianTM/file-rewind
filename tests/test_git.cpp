@@ -363,6 +363,48 @@ private slots:
         QVERIFY(!window.pushRestoreFiles->isEnabled());
     }
 
+    void historyReadFailureDisablesFirstCheckpoint_data()
+    {
+        QTest::addColumn<bool>("throughHelper");
+        QTest::newRow("personal folder") << false;
+        QTest::newRow("system folder") << true;
+    }
+
+    void historyReadFailureDisablesFirstCheckpoint()
+    {
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QFETCH(bool, throughHelper);
+        QTemporaryDir dir, helperRoot;
+        if (throughHelper && !useHelper(helperRoot)) {
+            QSKIP("helper tests run as an ordinary user only");
+        }
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", dir.path()});
+        MainWindow window(parser);
+        QVERIFY(window.pushFirstCheckpoint->isEnabled()); // no store
+        if (!throughHelper && !Cmd::isRoot()) {
+            QVERIFY(QDir().mkpath(window.git.gitDir())); // failed first init, still retryable
+            window.refresh();
+            QVERIFY(window.pushFirstCheckpoint->isEnabled());
+        }
+        QVERIFY(window.git.ensureRepo());
+        window.refresh();
+        QVERIFY(window.pushFirstCheckpoint->isEnabled()); // unborn HEAD
+        writeFile(dir.filePath("notes"), "saved");
+        QCOMPARE(window.git.createCheckpoint("base"), Git::Result::Created);
+        const QString head = window.git.gitDir() + "/HEAD";
+        const QByteArray original = readFile(head);
+        writeFile(head, QByteArray(40, '1') + '\n'); // references a missing commit
+        window.refresh();
+        QCOMPARE(window.folderState, Git::Presence::Unavailable);
+        QVERIFY(!window.pushFirstCheckpoint->isEnabled());
+        QVERIFY(!window.git.lastError().isEmpty());
+        writeFile(head, original);
+        window.refresh();
+        QCOMPARE(window.checkpointList.size(), 1);
+    }
+
     void createdCheckpointSurvivesEmptyRefresh()
     {
         WindowEnvironment environment;

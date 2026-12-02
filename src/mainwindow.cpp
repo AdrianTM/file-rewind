@@ -690,6 +690,9 @@ void MainWindow::refresh()
     }
     setBusy(true, false);
     folderState = git.folderState();
+    if (folderState != Git::Presence::Unavailable && !git.readCheckpoints(checkpointList)) {
+        folderState = Git::Presence::Unavailable;
+    }
     if (folderState == Git::Presence::Unavailable) {
         setBusy(false, false);
         lastRefresh = QDateTime::currentDateTime();
@@ -703,7 +706,6 @@ void MainWindow::refresh()
                                   tr("Try again"), [this] { refresh(); });
         return;
     }
-    checkpointList = git.checkpoints();
     unsaved = checkpointList.isEmpty() ? ChangeScan() : git.changesSince(checkpointList.first().id);
     setBusy(false, false);
     lastRefresh = QDateTime::currentDateTime();

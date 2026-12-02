@@ -291,7 +291,7 @@ op_git() {
     shift 2
     if [[ $* == "rev-parse --git-dir" ]]; then
         # "do checkpoints exist" must work before anything else
-        [[ -d $STORE ]] || exit 1
+        [[ -e $STORE || -L $STORE ]] || exit 1
     fi
     require_trusted_store
 

@@ -132,6 +132,7 @@ public:
 
     [[nodiscard]] bool isProtected(); // has at least one checkpoint
     [[nodiscard]] QList<Checkpoint> checkpoints();
+    bool readCheckpoints(QList<Checkpoint> &list); // empty on success means there is no history
     [[nodiscard]] ChangeScan changesSince(const QString &id);
     [[nodiscard]] QString diff(const QString &id, const QStringList &files, bool *ok = nullptr);
     [[nodiscard]] QList<FileVersion> fileHistory(const QString &path); // newest first
