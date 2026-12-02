@@ -30,7 +30,6 @@ Choose **Compare…** to see how the selected file differs from its saved versio
 - **Deleted folders can come back**: checkpoints are stored outside the folder
 - **No Git knowledge or setup**: no name/e-mail prompts, no Git terms in the interface
 - **System folders**: folders that need administrator rights are handled through polkit
-- **Internationalization**: multi-language support with 10+ translations
 
 ## Installation
 
@@ -129,12 +128,6 @@ Personal jobs run as the user, and system jobs run as root.
 3. Follow the existing code style
 4. Test your changes thoroughly
 5. Submit a pull request
-
-### Translation Contributions
-
-- Please join Translation Forum: https://forum.mxlinux.org/viewforum.php?f=96
-- Please register on Transifex: https://forum.mxlinux.org/viewtopic.php?t=38671
-- Choose your language and start translating: https://app.transifex.com/anticapitalista/antix-development
 
 ## License
 
