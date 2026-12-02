@@ -1399,7 +1399,7 @@ void MainWindow::createCheckpoint()
     } else if (result == Git::Result::Partial) {
         showCheckpointNotice(NotificationBar::Type::Warning,
                              tr("The checkpoint was created, but not everything could be saved:"), report);
-    } else {
+    } else if (!checkpointList.isEmpty()) {
         notification->showMessage(NotificationBar::Type::Success,
                                   tr("Checkpoint “%1” created.").arg(htmlEscape(Git::displayLabel(checkpointList.first()))));
     }

@@ -6,6 +6,7 @@
 #include <QCommandLineParser>
 #include <QCryptographicHash>
 #include <QDesktopServices>
+#include <QListWidget>
 #include <QLockFile>
 #include <QMessageBox>
 #include <QProcess>
@@ -360,6 +361,35 @@ private slots:
         QVERIFY(window.openFolder(second.path()));
         QVERIFY(window.checkedFiles().isEmpty());
         QVERIFY(!window.pushRestoreFiles->isEnabled());
+    }
+
+    void createdCheckpointSurvivesEmptyRefresh()
+    {
+        WindowEnvironment environment;
+        QVERIFY(environment.init());
+        QTemporaryDir dir;
+        const QString folder = dir.filePath("work");
+        QVERIFY(QDir().mkdir(folder));
+        writeFile(folder + "/notes", "old");
+        Git git(folder);
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        writeFile(folder + "/notes", "new");
+        QCommandLineParser parser;
+        parser.process(QStringList {"test", folder});
+        MainWindow window(parser);
+        window.timeline->setCurrentRow(window.timeline->count() - 1);
+        // Returning to Now happens after the checkpoint is written, just before refresh.
+        connect(window.timeline, &QListWidget::currentRowChanged, &window, [&](int row) {
+            if (row == 0) {
+                QVERIFY(QDir().rename(folder, dir.filePath("moved")));
+                QVERIFY(QFile::link("/tmp", folder));
+            }
+        });
+        QTimer::singleShot(0, [] { qobject_cast<QDialog *>(QApplication::activeModalWidget())->accept(); });
+        window.createCheckpoint();
+        QVERIFY(window.checkpointList.isEmpty());
+        QVERIFY(window.git.folder().isEmpty());
+        QCOMPARE(runGit(dir.path(), {"--git-dir=" + git.gitDir(), "show", "HEAD:notes"}), QByteArray("new"));
     }
 
     void previewsKeepTheirRelativePaths()
