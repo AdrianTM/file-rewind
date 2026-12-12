@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <ctime>
 #include <fcntl.h>
+#include <future>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/resource.h>
@@ -827,6 +828,32 @@ private slots:
         QVERIFY(QFile::link(parent.path(), spool.path()));
         QCOMPARE(run().exitCode, 1);
         QVERIFY(!QFileInfo::exists(parent.filePath(stamps.first())));
+    }
+
+    void personalScheduleChangesAreSerialized()
+    {
+        QTemporaryDir jobs;
+        const QString cron = jobs.filePath("crontab");
+        writeFile(cron, R"(#!/bin/sh
+case "$1" in
+    -l) cat "$0.table"; sleep 0.2 ;;
+    -) cat >"$0.table" ;;
+    *) exit 2 ;;
+esac
+)");
+        setMode(cron, 0700);
+        writeFile(cron + ".table", "# unrelated\n");
+        Schedule::setUserCrontabForTesting(cron);
+        const auto reset = qScopeGuard([] { Schedule::setUserCrontabForTesting({}); });
+        const auto schedule = [](const QString &folder) {
+            return Schedule::set(folder, "/store", false, Schedule::Frequency::Hourly);
+        };
+        auto first = std::async(std::launch::async, schedule, "/first");
+        QVERIFY(schedule("/second"));
+        QVERIFY(first.get());
+        QCOMPARE(Schedule::current("/first", false), Schedule::Frequency::Hourly);
+        QCOMPARE(Schedule::current("/second", false), Schedule::Frequency::Hourly);
+        QVERIFY(readFile(cron + ".table").contains("# unrelated"));
     }
 
     void deletionChecksPersonalSchedule_data()

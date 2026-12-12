@@ -28,13 +28,16 @@
 #include <QDateTime>
 #include <QDir>
 #include <QDebug>
+#include <QLockFile>
 #include <QProcessEnvironment>
+#include <QStandardPaths>
 #include <QStringList>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <optional>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -223,6 +226,21 @@ bool Schedule::set(const QString &folder, const QString &store, bool system, Fre
         return false;
     }
     QStringList lines;
+    // Every personal job shares one table. Keep the lock through installation and readback.
+    std::optional<QLockFile> lock;
+    if (!system) {
+        const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+        if (!runtime.isEmpty()) {
+            lock.emplace(runtime + QStringLiteral("/file-rewind-crontab.lock"));
+            lock->setStaleLockTime(0);
+        }
+        if (!lock || !lock->tryLock(5000)) {
+            if (error) {
+                *error = QCoreApplication::translate("Schedule", "Could not lock the list of scheduled tasks.");
+            }
+            return false;
+        }
+    }
     const auto mine = [&folder](const QString &line) { return belongsTo(line, folder); };
     if (!system || frequency == Frequency::Off) {
         if (readLines(system, &lines, error, frequency != Frequency::Off)) {
