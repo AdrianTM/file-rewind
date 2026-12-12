@@ -2015,6 +2015,7 @@ QString Git::commitMessage(const QString &label, Checkpoint::Kind kind)
 
 namespace
 {
+QList<QByteArray> parents(const QByteArray &path);
 bool parseMetadata(const QByteArray &data, Git::Metadata *map); // below, with the other metadata code
 } // namespace
 
@@ -2813,7 +2814,7 @@ bool Git::restoreFolder(const Checkpoint &target, QString *safetyId)
 //   checkpoint needs a folder; restoring exactly these from the safety checkpoint
 //   undoes the restore.
 bool Git::stageRestoreCollisions(const Checkpoint &target, const QStringList &files, QStringList *affected,
-                                 QByteArray *staged)
+                                 QByteArray *staged, QByteArray *excluded)
 {
     const QString unsafeNames
         = tr("Some file names here are not valid text, so File Rewind can't restore them safely.");
@@ -2924,6 +2925,37 @@ bool Git::stageRestoreCollisions(const Checkpoint &target, const QStringList &fi
     }
     const QList<QByteArray> indexList = index.out.split('\0');
     const QSet<QByteArray> tracked(indexList.cbegin(), indexList.cend());
+    if (excluded && storageMode == Storage::Central) {
+        // Safety staging can make ignored files tracked. Include missing targets too, since
+        // checkout stages them, but never probe through a blocking file or symlink.
+        QByteArray names;
+        for (const QByteArray &path : targets - tracked) {
+            bool blocked = false;
+            for (const QByteArray &parent : parents(path)) {
+                if (blockers.contains(parent)) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) {
+                names += "./" + path + '\0';
+            }
+        }
+        if (!names.isEmpty()) {
+            const CmdResult ignored = git({QStringLiteral("--no-literal-pathspecs"), QStringLiteral("check-ignore"),
+                                           QStringLiteral("--no-index"), QStringLiteral("-z"), QStringLiteral("--stdin")},
+                                          names);
+            if (!ignored.ok() && ignored.exitCode != 1) {
+                setError(ignored);
+                return false;
+            }
+            for (const QByteArray &name : ignored.out.split('\0')) {
+                if (name.startsWith("./")) {
+                    *excluded += name.mid(2) + '\0';
+                }
+            }
+        }
+    }
     QByteArray toAdd; // NUL-separated raw paths
     for (const QByteArray &path : std::as_const(existing)) {
         if (!readable(path)) {
@@ -3074,11 +3106,11 @@ bool Git::listInside(const QByteArray &folder, QList<QByteArray> *entries)
 // and the entries this function added itself (only in the app's own, locked stores) are taken
 // out again. A failure after a successful "git add" (e.g. the commit itself) leaves that staging.
 bool Git::saveBeforeRestore(const Checkpoint &target, const QStringList &files, const QString &label,
-                            QStringList *affected, QString *safetyId)
+                            QStringList *affected, QString *safetyId, QByteArray *excluded)
 {
     QByteArray staged;
     const QString headBefore = headId();
-    bool ok = stageRestoreCollisions(target, files, affected, &staged);
+    bool ok = stageRestoreCollisions(target, files, affected, &staged, excluded);
     if (ok && saveCheckpoint(label, Checkpoint::Kind::Safety) == Result::Failed) {
         ok = false;
         // Take back only what this operation staged, and only if it wasn't committed after all
@@ -3135,9 +3167,27 @@ bool Git::restoreFiles(const Checkpoint &target, const QStringList &files, QStri
     if (!checkNestedProjects(target, files)) {
         return false;
     }
+    QByteArray excluded;
+    const bool restored = restoreSelected(target, files, safetyId, affected, &excluded);
+    // Keep the safety and restore commits intact, but leave exclusions pending in the index
+    // even on a no-op restore or an error after safety staging.
+    if (!excluded.isEmpty()) {
+        const CmdResult removed = git({QStringLiteral("update-index"), QStringLiteral("--force-remove"),
+                                       QStringLiteral("-z"), QStringLiteral("--stdin")}, excluded);
+        if (!removed.ok()) {
+            error += tr("Also, some files could not be unstaged again:") + ' ' + removed.errText();
+            return false;
+        }
+    }
+    return restored;
+}
+
+bool Git::restoreSelected(const Checkpoint &target, const QStringList &files, QString *safetyId, QStringList *affected,
+                          QByteArray *excluded)
+{
     QStringList changed;
     if (!saveBeforeRestore(target, files, tr("Before restoring files from ‘%1’").arg(referenceName(target)), &changed,
-                           safetyId)) {
+                           safetyId, excluded)) {
         return false;
     }
     if (affected) {

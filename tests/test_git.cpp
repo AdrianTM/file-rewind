@@ -2650,6 +2650,32 @@ esac
         QCOMPARE(modeOf(outside.path() + "/x"), mode_t(0640));
     }
 
+    void selectedRestoreKeepsExcludedFiles()
+    {
+        QTemporaryDir dir;
+        const QString file = dir.filePath("file");
+        writeFile(file, "saved");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+        QVERIFY(git.excludeFile("file"));
+        QCOMPARE(git.createCheckpoint("exclude"), Git::Result::Created);
+
+        for (int i = 0; i < 3; ++i) {
+            if (i == 1) {
+                writeFile(file, "changed");
+            } else if (i == 2) {
+                QVERIFY(QFile::remove(file));
+            }
+            QVERIFY2(git.restoreFiles(one, {"file"}), qPrintable(git.lastError()));
+            QCOMPARE(readFile(file), QByteArray("saved"));
+            QCOMPARE(git.changesSince(git.checkpoints().first().id, true).pendingExclusions, QStringList {"file"});
+            QCOMPARE(git.createCheckpoint("exclude again"), Git::Result::Created);
+        }
+        writeFile(file, "later edit");
+        QCOMPARE(git.createCheckpoint("later"), Git::Result::NothingToSave);
+    }
+
     void selectedRestoreKeepsExistingParentMode()
     {
         QTemporaryDir dir;

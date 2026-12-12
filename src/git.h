@@ -285,14 +285,16 @@ private:
     void checkRootTrust();
     bool createFolderSafely(const QString &path);
     bool stageRestoreCollisions(const Checkpoint &target, const QStringList &files, QStringList *affected,
-                                QByteArray *staged);
+                                QByteArray *staged, QByteArray *excluded);
     CmdResult findProbe(const QStringList &relativePaths);
     CmdResult findWalk(const QString &relativePath);
     [[nodiscard]] QString lockName() const;
     bool probePaths(const QList<QByteArray> &paths, QHash<QByteArray, char> *types);
     bool listInside(const QByteArray &folder, QList<QByteArray> *entries);
+    bool restoreSelected(const Checkpoint &target, const QStringList &files, QString *safetyId, QStringList *affected,
+                         QByteArray *excluded);
     bool saveBeforeRestore(const Checkpoint &target, const QStringList &files, const QString &label,
-                           QStringList *affected, QString *safetyId);
+                           QStringList *affected, QString *safetyId, QByteArray *excluded = nullptr);
     [[nodiscard]] bool repoExists();
     [[nodiscard]] QString headId();
     [[nodiscard]] static QString storeName(const QString &folder);
