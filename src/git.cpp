@@ -4405,13 +4405,33 @@ bool Git::restoreCheckoutHere(const QString &targetId, const QString &safetyId, 
         error = tr("Only a restore that was checked first can be done.");
         return false;
     }
-    QStringList args {QStringLiteral("restore"), QStringLiteral("--source=") + targetId, QStringLiteral("--staged"),
-                      QStringLiteral("--worktree"), QStringLiteral("--")};
-    args += whole ? QStringList {QStringLiteral(".")} : files; // files the checkpoint lacks are removed
-    const CmdResult restored = privately([&] { return git(args); });
-    if (!restored.ok()) {
-        setError(restored);
-        return false;
+    // Git rejects "." when neither side has files. A root-only plan can also
+    // represent gitlinks, and a nonempty index still needs its removals.
+    bool metadataOnly = false;
+    if (whole && plan.size() == 1 && plan.first().path == ".") {
+        const CmdResult tree = git({QStringLiteral("ls-tree"), QStringLiteral("-z"), targetId});
+        if (!tree.ok()) {
+            setError(tree);
+            return false;
+        }
+        if (tree.out.isEmpty()) {
+            const CmdResult index = git({QStringLiteral("ls-files"), QStringLiteral("-z"), QStringLiteral("--cached")});
+            if (!index.ok()) {
+                setError(index);
+                return false;
+            }
+            metadataOnly = index.out.isEmpty();
+        }
+    }
+    if (!metadataOnly) {
+        QStringList args {QStringLiteral("restore"), QStringLiteral("--source=") + targetId, QStringLiteral("--staged"),
+                          QStringLiteral("--worktree"), QStringLiteral("--")};
+        args += whole ? QStringList {QStringLiteral(".")} : files; // files the checkpoint lacks are removed
+        const CmdResult restored = privately([&] { return git(args); });
+        if (!restored.ok()) {
+            setError(restored);
+            return false;
+        }
     }
     // What git left, by identity: permissions are only ever given to these objects. Entries the
     // check found and git keeps must still be those; everything must be there, of its type.

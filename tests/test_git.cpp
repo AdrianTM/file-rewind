@@ -2726,6 +2726,23 @@ esac
         QCOMPARE(git.fileHistory(name + "/child").size(), 2);
     }
 
+    void restoreEmptyFolderMode()
+    {
+        QTemporaryDir dir;
+        setMode(dir.path(), 0700);
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("empty"), Git::Result::Created);
+        const Checkpoint empty = git.checkpoints().first();
+        setMode(dir.path(), 0750);
+        QCOMPARE(git.changesSince(empty.id).changes.size(), 1);
+        QVERIFY2(git.restoreFolder(empty), qPrintable(git.lastError()));
+        QCOMPARE(modeOf(dir.path()), mode_t(0700));
+
+        writeFile(dir.filePath("later"), "remove me");
+        QVERIFY2(git.restoreFolder(empty), qPrintable(git.lastError()));
+        QVERIFY(!QFileInfo::exists(dir.filePath("later")));
+    }
+
     void selectedRestoreKeepsExistingParentMode()
     {
         QTemporaryDir dir;
