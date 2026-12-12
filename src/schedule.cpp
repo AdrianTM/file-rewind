@@ -195,10 +195,12 @@ void Schedule::setUserCrontabForTesting(const QString &program)
     userCrontab = program.isEmpty() ? QStringLiteral("crontab") : program;
 }
 
-Schedule::Frequency Schedule::current(const QString &folder, bool system)
+std::optional<Schedule::Frequency> Schedule::current(const QString &folder, bool system, QString *error)
 {
     QStringList lines;
-    readLines(system, &lines);
+    if (!readLines(system, &lines, error)) {
+        return std::nullopt;
+    }
     const QString job = ' ' + jobCommand(folder);
     for (const QString &line : lines) {
         if (!belongsTo(line, folder)) {

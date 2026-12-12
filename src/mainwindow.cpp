@@ -565,7 +565,7 @@ QWidget *MainWindow::buildFooter()
     comboSchedule->addItem(tr("Every day"), int(Schedule::Frequency::Daily));
     comboSchedule->addItem(tr("Every week"), int(Schedule::Frequency::Weekly));
     comboSchedule->addItem(tr("When the computer starts"), int(Schedule::Frequency::AtStartup));
-    comboSchedule->setToolTip(tr("Save a checkpoint regularly, but only when something changed"));
+    comboSchedule->setPlaceholderText(tr("Unknown"));
     labelSchedule->setBuddy(comboSchedule);
     connect(comboSchedule, &QComboBox::activated, this, &MainWindow::scheduleChanged);
     scheduleBox = new QWidget(footer);
@@ -1127,11 +1127,12 @@ void MainWindow::updateSchedule()
     const bool usable = folderState == Git::Presence::Present;
     comboSchedule->setEnabled(usable);
     labelSchedule->setEnabled(usable);
-    if (!usable) {
-        return;
-    }
-    const auto frequency = Schedule::current(git.folder(), systemFolder());
-    comboSchedule->setCurrentIndex(comboSchedule->findData(int(frequency)));
+    QString error;
+    const auto frequency = usable ? Schedule::current(git.folder(), systemFolder(), &error) : std::nullopt;
+    comboSchedule->setCurrentIndex(frequency ? comboSchedule->findData(int(*frequency)) : -1);
+    comboSchedule->setAccessibleDescription(error);
+    comboSchedule->setToolTip(error.isEmpty() ? tr("Save a checkpoint regularly, but only when something changed")
+                                               : error);
 }
 
 void MainWindow::populateFolderMenu()
@@ -2148,7 +2149,7 @@ void MainWindow::scheduleChanged(int index)
         box.exec();
         return;
     }
-    comboSchedule->setCurrentIndex(index); // a refresh may have run while the list was open
+    updateSchedule(); // clear a previous read error or show a new one
     if (frequency == Schedule::Frequency::Off) {
         notification->showMessage(NotificationBar::Type::Info, tr("Automatic checkpoints are turned off."));
     } else if (frequency == Schedule::Frequency::Daily) {

@@ -1,6 +1,7 @@
 // Tests for the checkpoint store (src/git.cpp). Build with -DBUILD_TESTING=ON, run with ctest.
 #include <QFile>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QLabel>
 #include "widgets.h"
 #include <QCommandLineParser>
@@ -926,6 +927,25 @@ esac
         QCommandLineParser parser;
         parser.process(QStringList {"test", dir.path()});
         MainWindow window(parser);
+        if (mode == "read-error" || mode == "exit-127") {
+            QString error;
+            QVERIFY(!Schedule::current(dir.path(), false, &error));
+            QVERIFY(error.contains("read denied"));
+            QCOMPARE(window.comboSchedule->currentIndex(), -1);
+            QVERIFY(!window.comboSchedule->placeholderText().isEmpty());
+            QVERIFY(window.comboSchedule->toolTip().contains("read denied"));
+            window.folderState = Git::Presence::Missing;
+            window.updateSchedule();
+            QVERIFY(window.comboSchedule->accessibleDescription().isEmpty());
+            QVERIFY(!window.comboSchedule->toolTip().contains("read denied"));
+            window.folderState = Git::Presence::Present;
+            const EnvOverride retry("RESTORE_TEST_CRON_MODE", "working");
+            window.updateSchedule();
+            QCOMPARE(window.comboSchedule->currentData().toInt(), int(Schedule::Frequency::Hourly));
+            QVERIFY(!window.comboSchedule->toolTip().contains("read denied"));
+        } else if (mode == "no-table" || mode == "off") {
+            QCOMPARE(window.comboSchedule->currentIndex(), 0);
+        }
         const QString warning = confirmDeletion(window);
         if (active) {
             QVERIFY(warning.contains("checkpoints were kept"));

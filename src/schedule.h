@@ -23,6 +23,7 @@
 #define SCHEDULE_H
 
 #include <QString>
+#include <optional>
 
 // Automatic checkpoints through cron. Folders the user owns go in the user's
 // crontab; system folders go in /etc/cron.d/file-rewind (run as root).
@@ -34,7 +35,7 @@ enum class Frequency { Off, Hourly, Daily, Weekly, AtStartup };
 // Run a scheduled checkpoint. Daily jobs share a locked date record for each folder and store.
 int runCheckpoint(const QString &folder, const QString &store, bool daily);
 
-[[nodiscard]] Frequency current(const QString &folder, bool system);
+[[nodiscard]] std::optional<Frequency> current(const QString &folder, bool system, QString *error = nullptr);
 void setSystemCronFileForTesting(const QString &path); // empty: the real one
 void setUserCrontabForTesting(const QString &program); // absolute test executable; empty: crontab
 // store: the folder's checkpoint store (system jobs are only created for a store root owns)
