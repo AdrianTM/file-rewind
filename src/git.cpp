@@ -36,6 +36,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QScopeGuard>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QStandardPaths>
 #include <QSysInfo>
@@ -826,7 +827,9 @@ bool Git::isProtected()
 
 bool Git::ensureRepo()
 {
-    if (repoExists()) {
+    const bool exists = repoExists();
+    const QString pending = repoDir + QStringLiteral("/file-rewind-initializing");
+    if (exists && (elevate || rootMode || !QFileInfo::exists(pending))) {
         return true;
     }
     if (authCancelled) {
@@ -858,24 +861,101 @@ bool Git::ensureRepo()
         // nothing to create: "git init" makes .git inside the existing folder
     } else if (storeRoot == systemStoreRoot() ? !makePrivateDir(storeRoot)
                                               : (!makeOwnFolderPrivate(storeRoot, true)
-                                                 || !makeOwnFolderPrivate(repoDir, true))) {
+                                                 || (!rootMode && !makeOwnFolderPrivate(repoDir, true)))) {
         error = tr("Could not create the folder %1").arg(storeRoot);
         return false;
     }
 
-    CmdResult result = git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--object-format=sha1")});
-    if (!result.ok()) {
-        setError(result);
+    if (rootMode) {
+        // Root must never adopt an unbound store. Publish only a fully initialized one.
+        if (storageMode != Storage::Central || QFileInfo::exists(repoDir) || !untrusted.isEmpty()) {
+            error = untrusted.isEmpty() ? tr("Could not create the folder %1").arg(repoDir) : untrusted;
+            return false;
+        }
+        QTemporaryDir staging(storeRoot + QStringLiteral("/init-XXXXXX"));
+        if (!staging.isValid()) {
+            error = staging.errorString();
+            return false;
+        }
+        const QString destination = repoDir;
+        QScopedValueRollback<QString> restore(repoDir, staging.filePath(QStringLiteral("store")));
+        if (!initializeStore(excludes.toUtf8(), false)) {
+            return false;
+        }
+        if (!QDir().rename(repoDir, destination)) {
+            error = tr("Could not create the folder %1").arg(destination);
+            return false;
+        }
+        return true;
+    }
+
+    // Only retry repositories whose initialization we started, never an existing Git project.
+    QFile marker(pending);
+    if (!marker.open(QIODevice::WriteOnly | QIODevice::Append)) {
+        error = pending + QStringLiteral(": ") + marker.errorString();
         return false;
     }
-    Cmd::run(gitProgram(), {QStringLiteral("config"), QStringLiteral("--file"), repoDir + QStringLiteral("/config"),
-                            configKey, workTree});
+    marker.close();
+    if (!initializeStore(excludes.toUtf8(), exists)) {
+        if (!repoExists()) {
+            marker.remove(); // leave an empty directory retryable from the first-checkpoint UI
+        }
+        return false;
+    }
+    if (!marker.remove()) {
+        error = pending + QStringLiteral(": ") + marker.errorString();
+        return false;
+    }
+    return true;
+}
 
-    const QString excludeFile = repoDir + QStringLiteral("/info/exclude");
-    QDir().mkpath(QFileInfo(excludeFile).path());
-    QFile file(excludeFile);
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        file.write(excludes.toUtf8());
+bool Git::initializeStore(const QByteArray &excludes, bool initialized)
+{
+    if (!initialized) {
+        const CmdResult result
+            = git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--object-format=sha1")});
+        if (!result.ok()) {
+            setError(result);
+            return false;
+        }
+    }
+    const CmdResult bound = Cmd::run(gitProgram(), {QStringLiteral("config"), QStringLiteral("--file"),
+                                                    repoDir + QStringLiteral("/config"), configKey, workTree});
+    if (!bound.ok()) {
+        setError(bound);
+        return false;
+    }
+
+    const QString info = repoDir + QStringLiteral("/info");
+    if (!QDir().mkpath(info)) {
+        error = tr("Could not create the folder %1").arg(info);
+        return false;
+    }
+    const QString path = info + QStringLiteral("/exclude");
+    QFile previous(path);
+    QByteArray rules;
+    if (previous.exists()) {
+        if (!previous.open(QIODevice::ReadOnly)) {
+            error = path + QStringLiteral(": ") + previous.errorString();
+            return false;
+        }
+        rules = previous.readAll();
+        if (previous.error() != QFile::NoError) {
+            error = path + QStringLiteral(": ") + previous.errorString();
+            return false;
+        }
+        if (rules.contains(excludes)) {
+            return true;
+        }
+        if (!rules.endsWith('\n') && !rules.isEmpty()) {
+            rules += '\n';
+        }
+    }
+    rules += excludes;
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(rules) != rules.size() || !file.flush() || !file.commit()) {
+        error = path + QStringLiteral(": ") + file.errorString();
+        return false;
     }
     return true;
 }

@@ -243,6 +243,7 @@ private:
     };
     CmdResult stageSafetyCheckpoint();
     bool ensureRepo();
+    bool initializeStore(const QByteArray &excludes, bool initialized);
     Result saveCheckpoint(const QString &label, Checkpoint::Kind kind, const QStringList &files = {});
     bool projectRoots(const QStringList &files, QStringList *roots, QStringList *uncertain, bool *complete,
                       bool walk = true);

@@ -586,11 +586,18 @@ op_init() { # ignore rules on stdin
     make_private_store_root || die "cannot create $SYSTEM_STORE"
     [[ ! -e $STORE && ! -L $STORE ]] || die "the checkpoint store already exists"
     local excludes
-    excludes=$(head -c 65536)
+    excludes=$(head -c 65536) || exit
+    # An unbound store cannot pass the next trust check. Publish only after all writes succeed.
+    local destination=$STORE
+    scratch=$(mktemp -d -- "$SYSTEM_STORE/init-XXXXXXXXXX") || die "cannot prepare store"
+    trap 'rm -rf -- "$scratch"' EXIT
+    STORE=$scratch/store
     git_command
     "${GITCMD[@]}" init -q --object-format=sha1 || exit
     "$GIT" config --file "$STORE/config" file-rewind.folder "$FOLDER" || exit
-    mkdir -p -- "$STORE/info" && printf '%s\n' "$excludes" >"$STORE/info/exclude"
+    mkdir -p -- "$STORE/info" || exit
+    printf '\n%s\n' "$excludes" >>"$STORE/info/exclude" || exit
+    mv -T -- "$STORE" "$destination"
 }
 
 op_mkdir() {

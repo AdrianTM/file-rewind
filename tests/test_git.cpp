@@ -2743,6 +2743,70 @@ esac
         QVERIFY(!QFileInfo::exists(dir.filePath("later")));
     }
 
+    void rootPublishesOnlyCompleteStore_data()
+    {
+        QTest::addColumn<bool>("helper");
+        QTest::newRow("direct") << false;
+        QTest::newRow("helper") << true;
+    }
+
+    void rootPublishesOnlyCompleteStore()
+    {
+        QFETCH(bool, helper);
+        QTemporaryDir dir, templates, root;
+        if (helper) {
+            if (!useHelper(root)) {
+                QSKIP("helper tests run as an ordinary user only");
+            }
+        } else {
+            Git::setRootTrustCheckForTesting(int(getuid()));
+        }
+        Git git(dir.path());
+        QVERIFY(git.runsAsRoot() || git.needsElevation());
+        QVERIFY(QDir().mkpath(templates.filePath("info/exclude")));
+        writeFile(templates.filePath("info/exclude/block"), "not a rules file");
+        {
+            EnvOverride badTemplate("GIT_TEMPLATE_DIR", QFile::encodeName(templates.path()));
+            QVERIFY(!git.ensureRepo());
+            QVERIFY(!QFileInfo::exists(git.gitDir()));
+        }
+        QVERIFY2(git.ensureRepo(), qPrintable(git.lastError()));
+        if (!helper) {
+            QVERIFY(Git::protectedFolders().contains(dir.path()));
+        }
+        QCOMPARE(git.createCheckpoint("first"), Git::Result::Created);
+    }
+
+    void incompleteStoreRetriesAfterInit()
+    {
+        if (Cmd::isRoot()) {
+            QSKIP("personal stores only");
+        }
+        QTemporaryDir dir;
+        Git git(dir.path());
+        const QString path = git.gitDir() + "/info/exclude";
+        QVERIFY(QDir().mkpath(path)); // a directory prevents writing the rules
+        QVERIFY(!git.ensureRepo());
+        QVERIFY(!git.lastError().isEmpty());
+        QVERIFY(QFileInfo::exists(git.gitDir() + "/HEAD"));
+        QVERIFY(QDir().rmdir(path));
+        writeFile(path, "custom");
+        const QString lock = git.gitDir() + "/config.lock";
+        writeFile(lock, "");
+        QVERIFY(!git.ensureRepo());
+        QVERIFY(!git.lastError().isEmpty());
+        QVERIFY(QFile::remove(lock));
+
+        Git retry(dir.path());
+        QCOMPARE(retry.createCheckpoint("first"), Git::Result::Created);
+        QVERIFY(Git::protectedFolders().contains(dir.path()));
+        const QByteArray rules = readFile(path);
+        QVERIFY(rules.startsWith("custom\n"));
+        QVERIFY(rules.contains("*.swp\n"));
+        QVERIFY(retry.ensureRepo());
+        QCOMPARE(readFile(path), rules);
+    }
+
     void selectedRestoreKeepsExistingParentMode()
     {
         QTemporaryDir dir;
