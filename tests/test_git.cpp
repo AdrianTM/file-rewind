@@ -2650,6 +2650,28 @@ esac
         QCOMPARE(modeOf(outside.path() + "/x"), mode_t(0640));
     }
 
+    void selectedRestoreKeepsExistingParentMode()
+    {
+        QTemporaryDir dir;
+        const QString sub = dir.filePath("sub");
+        QVERIFY(QDir().mkdir(sub));
+        setMode(sub, 0755);
+        writeFile(sub + "/file", "saved");
+        Git git(dir.path());
+        QCOMPARE(git.createCheckpoint("one"), Git::Result::Created);
+        const Checkpoint one = git.checkpoints().first();
+
+        QVERIFY(QFile::remove(sub + "/file"));
+        setMode(sub, 0700);
+        QVERIFY2(git.restoreFiles(one, {"sub/file"}), qPrintable(git.lastError()));
+        QCOMPARE(readFile(sub + "/file"), QByteArray("saved"));
+        QCOMPARE(modeOf(sub), mode_t(0700));
+
+        QVERIFY(QDir(sub).removeRecursively());
+        QVERIFY2(git.restoreFiles(one, {"sub/file"}), qPrintable(git.lastError()));
+        QCOMPARE(modeOf(sub), mode_t(0755));
+    }
+
     // A change of permissions alone is a checkpoint, and Undo brings it back
     void permissionChangeAloneIsKept()
     {

@@ -4205,6 +4205,10 @@ bool Git::checkPrivateCreationHere(const QString &targetId, const QString &safet
         entry.existed = exists && (entry.type == 'd' ? S_ISDIR(st.st_mode)
                                    : entry.type == 'l' ? S_ISLNK(st.st_mode)
                                                        : S_ISREG(st.st_mode));
+        // An empty parent can exist even though the safety tree has no entry below it.
+        if (!whole && entry.type == 'd' && entry.existed) {
+            entry.hasMeta = false;
+        }
         entry.rewritten = entry.type != 'd' && (!entry.existed || rewritten.contains(entry.path));
         entry.dev = st.st_dev;
         entry.ino = st.st_ino;
