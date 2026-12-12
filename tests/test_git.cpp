@@ -1912,7 +1912,7 @@ esac
                                                          "--cleanup=whitespace", "-F", "-", "-F", "-"};
         QTest::newRow("cached patch") << QStringList {"git", "STORE", "FOLDER", "diff", "--cached", "HEAD"};
         QTest::newRow("history of two files") << QStringList {"git", "STORE", "FOLDER", "log", "--no-show-signature",
-                                                              "--no-renames", "--name-status", "FMT_H", "--", "a", "b"};
+                                                              "--no-renames", "--raw", "-z", "FMT_H", "--", "a", "b"};
         QTest::newRow("restore without paths") << QStringList {"git", "STORE", "FOLDER", "restore", "--source=HEAD",
                                                                "--staged", "--worktree", "--"};
         QTest::newRow("literal placeholder") << QStringList {"git", "STORE", "FOLDER", "diff", "--name-status", "-z",
@@ -2674,6 +2674,29 @@ esac
         }
         writeFile(file, "later edit");
         QCOMPARE(git.createCheckpoint("later"), Git::Result::NothingToSave);
+    }
+
+    void fileHistorySkipsDescendants()
+    {
+        QTemporaryDir dir;
+        const QString name = QStringLiteral("item\x1e\n");
+        const QString path = dir.filePath(name);
+        Git git(dir.path());
+        writeFile(path, "file");
+        QCOMPARE(git.createCheckpoint("file"), Git::Result::Created);
+        QVERIFY(QFile::remove(path));
+        QVERIFY(QDir().mkdir(path));
+        writeFile(path + "/child", "first");
+        QCOMPARE(git.createCheckpoint("folder"), Git::Result::Created);
+        writeFile(path + "/child", "second");
+        QCOMPARE(git.createCheckpoint("child"), Git::Result::Created);
+
+        const auto versions = git.fileHistory(name);
+        QCOMPARE(versions.size(), 2);
+        QCOMPARE(versions.first().checkpoint.label, QString("folder"));
+        QCOMPARE(versions.first().change, FileChange::Kind::Deleted);
+        QCOMPARE(versions.last().change, FileChange::Kind::Added);
+        QCOMPARE(git.fileHistory(name + "/child").size(), 2);
     }
 
     void selectedRestoreKeepsExistingParentMode()

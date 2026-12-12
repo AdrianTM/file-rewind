@@ -977,30 +977,43 @@ QList<FileVersion> Git::fileHistory(const QString &path)
     if (!repoExists() || headId().isEmpty()) {
         return versions;
     }
-    // One record per checkpoint in which the file changed, followed by its status line
+    // Raw records include both modes, so a gitlink cannot masquerade as a file version.
     const CmdResult result
         = git({QStringLiteral("log"), QStringLiteral("--no-show-signature"), QStringLiteral("--no-renames"),
-               QStringLiteral("--name-status"), QStringLiteral("--format=%x1e") + logFormat() + QStringLiteral("%x1f"),
+               QStringLiteral("--raw"), QStringLiteral("-z"), QStringLiteral("--format=%x1e") + logFormat() + QStringLiteral("%x1f"),
                QStringLiteral("--"), path});
     if (!result.ok()) {
         setError(result);
         return versions;
     }
-    for (const QByteArray &record : result.out.split('\x1e')) {
-        const QList<QByteArray> fields = record.split('\x1f');
-        if (fields.size() < 5) {
+    const QByteArray wanted = path.toUtf8();
+    const auto records = result.out.split('\0');
+    Checkpoint checkpoint;
+    for (qsizetype i = 0; i < records.size(); ++i) {
+        const QByteArray &record = records.at(i);
+        if (record.startsWith('\x1e')) {
+            const auto fields = record.mid(1).split('\x1f');
+            checkpoint = fields.size() >= 5 ? parseCheckpoint(fields) : Checkpoint {};
+            continue;
+        }
+        // With renames disabled each raw status has exactly one NUL-terminated path.
+        const QByteArray status = record.trimmed();
+        if (!status.startsWith(':') || i + 1 >= records.size()) {
+            continue;
+        }
+        if (records.at(++i) != wanted || checkpoint.id.isEmpty()) {
+            continue;
+        }
+        const auto fields = status.mid(1).split(' ');
+        const auto blob = [](const QByteArray &mode) { return mode.startsWith("100") || mode == "120000"; };
+        if (fields.size() != 5 || (!blob(fields.at(0)) && !blob(fields.at(1)))) {
             continue;
         }
         FileVersion version;
-        version.checkpoint = parseCheckpoint(fields);
-        const QByteArray status = fields.at(4).trimmed();
-        if (status.startsWith('A')) {
-            version.change = FileChange::Kind::Added;
-        } else if (status.startsWith('D')) {
-            version.change = FileChange::Kind::Deleted;
-        } else {
-            version.change = FileChange::Kind::Modified;
-        }
+        version.checkpoint = checkpoint;
+        version.change = !blob(fields.at(1)) ? FileChange::Kind::Deleted
+                         : !blob(fields.at(0)) ? FileChange::Kind::Added
+                                               : FileChange::Kind::Modified;
         versions.append(version);
     }
     return versions;

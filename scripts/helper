@@ -262,7 +262,7 @@ git_form_arity() {
     case $1 in
     "rev-parse --git-dir" | "rev-parse -q --verify {REV}") echo none ;;
     "log -z --no-show-signature {FMT_C}") echo none ;;
-    "log --no-show-signature --no-renames --name-status {FMT_H} --") echo one ;;
+    "log --no-show-signature --no-renames --raw -z {FMT_H} --") echo one ;;
     "log --no-show-signature --no-renames --name-only -z --format=") echo none ;;
     "diff --name-status -z --no-renames {REV}") echo none ;;
     "diff --no-color --no-ext-diff --no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ {REV} --") echo some ;;
