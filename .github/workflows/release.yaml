@@ -41,6 +41,8 @@ jobs:
           omitBodyDuringUpdate: true
 
       - name: Trigger OBS workflow
+        # Keep disabled until file-rewind has its own OBS token with GitHub access.
+        if: ${{ false }}
         env:
           OBS_WORKFLOW_TOKEN: ${{ secrets.OBS_WORKFLOW_TOKEN }}
         run: |
